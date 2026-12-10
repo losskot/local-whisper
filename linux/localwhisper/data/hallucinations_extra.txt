@@ -10,7 +10,7 @@
 #
 # Origin: strings the bare whisper-server (large-v3-turbo) returned for 5 s of silence
 # and of quiet noise in ru, uk and en, and the whole-text list of the archive proxy
-# (srv/whisper/hallucinations/whole.txt) without the everyday single words people do
+# (the local whisper server's hallucination list) without the everyday single words people do
 # dictate ("thanks", "so", "the", "спасибо", "поехали", "песня", "смех").
 
 # observed on silence and noise

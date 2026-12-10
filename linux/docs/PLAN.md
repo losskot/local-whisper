@@ -67,7 +67,7 @@ Unit tests must cover: invalid `lang` becomes `en`; `output` other than `type`/`
 
 ### T2. Text processing and hallucination filter, with the Lua oracle (H, O)
 
-Goal: `textproc.py` reproducing SPEC section 7 and Appendix C exactly; `is_noise` = `is_hallucination` plus the extension list (`data/hallucinations_extra.txt` shipped with the package, seeded with `Продолжение следует`, `Дякую за перегляд`, `Дякую`, the entries of `~/Documents/code/srv/whisper/hallucinations/whole.txt` worth keeping; optional `LW_HOME/hallucinations.txt`) plus "no letter or digit at all" (for example `.`).
+Goal: `textproc.py` reproducing SPEC section 7 and Appendix C exactly; `is_noise` = `is_hallucination` plus the extension list (`data/hallucinations_extra.txt` shipped with the package, seeded with `Продолжение следует`, `Дякую за перегляд`, `Дякую`, the entries of the local whisper server's hallucination list worth keeping; optional `LW_HOME/hallucinations.txt`) plus "no letter or digit at all" (for example `.`).
 Files: `linux/localwhisper/textproc.py`, `linux/localwhisper/data/hallucinations_extra.txt`, `linux/tests/unit/test_textproc.py`, `linux/tests/oracle/lua_oracle.py` (the ctypes harness of ARCHITECTURE 9.2), `linux/tests/oracle/test_textproc_oracle.py`.
 Depends on: T1 (log only). About 500 lines.
 Acceptance:

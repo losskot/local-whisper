@@ -113,7 +113,7 @@ With `model` set to `API` a dictation goes through a chain: the `providers` list
 
 `kind` is `whispercpp` (a server with `POST /inference`) or `openai` (any server with an OpenAI-style `/v1/audio/transcriptions` URL; optional `api_key_file` with the key, mode 600, and `model`). The provider list is read at each dictation.
 
-Port 8002 or 8003: 8002 is an archiving proxy in front of the whisper server. It records every request, and the back-end order in its environment file starts with `elevenlabs` and `openai`, so audio sent there can leave this machine depending on that proxy's configuration. It is the default because VocaLinux and the Mac app use the same endpoint and because the proxy normalises quiet audio. Port 8003 is the bare local server: nothing is archived and nothing leaves the machine. To keep audio local, put `http://127.0.0.1:8003/inference` and `http://127.0.0.1:8003/health` in `url` and `health_url`. The tests and `lwctl feed` examples use 8003 only.
+Port 8002 or 8003: 8002 is an archiving proxy in front of the whisper server. It records every request and may forward audio to cloud back ends, so audio sent there can leave this machine depending on that proxy's configuration. It is the default because VocaLinux and the Mac app use the same endpoint and because the proxy normalises quiet audio. Port 8003 is the bare local server: nothing is archived and nothing leaves the machine. To keep audio local, put `http://127.0.0.1:8003/inference` and `http://127.0.0.1:8003/health` in `url` and `health_url`. The tests and `lwctl feed` examples use 8003 only.
 
 ## Voice trigger
 
