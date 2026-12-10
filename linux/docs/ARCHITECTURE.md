@@ -505,3 +505,13 @@ Discussions of people (the owner's rule: look for them before deciding):
 - Search results consulted by title and snippet only (not opened): ydotool issue 249, VocaLinux issue 164, TuxTalk issue 8, atx/wtype issue 45, askubuntu 1524311, the OSTT troubleshooting page, the gist about GNOME 50 and shell restarts, anomalyco/rune issues 20 and 85, extensions.gnome.org focused-window-d-bus and window-calls.
 
 Official sources only (no practitioner discussion found): GlobalShortcuts portal behaviour for modifier-only triggers (spec silent; behaviour taken from nested-shell tests and `globalshortcuts.c`); `stream.capture.sink` PipeWire property.
+
+## 12. Addendum after the overnight build (2026-12-10)
+
+Modules added after this document was written: `localwhisper/atspi_helper.py` (a persistent helper child process that answers AT-SPI focus queries, so a libatspi abort cannot reach the daemon; `focus.py` restarts it with a growing delay and the daemon closes it at stop), `localwhisper/wake.py` (daemon-side supervisor of the voice trigger) and `localwhisper/wake_listener.py` (the listener that runs in `~/.local-whisper/wake-venv`). `tools/wake-setup.sh` builds that venv and `tools/wake-score.sh` scores a voice against the three wake words.
+
+Protocol and recorder: the daemon accepts a `wake.trigger` request from a client with the `wake` capability and starts a dictation as a trigger press does. `python -m localwhisper.recorder -` is the raw mode: 16 kHz mono 16-bit PCM goes to stdout instead of WAV chunks, and the recorder and the listener share one process group.
+
+Behaviour changes found by the audits: a chord-guard cancel is silent and discards the audio (SPEC 4.2 describes the Mac, where it ends as a normal stop); `type` output mode pastes text that contains non-ASCII characters; daemon log lines that carry transcripts or window titles go to the log file only, and journald receives start, stop and error lines (`LogLevelMax=notice` in the unit); the log file rotates at 5 MB with one older file.
+
+Test audio added: `tests/audio/en_hey_mycroft.wav` and `en_hey_jarvis.wav` with sidecar text. The test voices came from the Piper recipe of section 8; the voice model is downloaded from huggingface.co.
