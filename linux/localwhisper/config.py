@@ -95,6 +95,21 @@ def get_enter_mode() -> bool:
     return _squash(_read("enter")) == "on"
 
 
+FOCUS_CHECK_MODES = ("title", "window", "off")
+
+
+def get_focus_check() -> str:
+    """Linux only (SPEC 8.3): `title` (default, Mac parity), `window` (signature without the
+    window title) or `off`; anything else is `title`."""
+    mode = _squash(_read("focus_check"))
+    return mode if mode in FOCUS_CHECK_MODES else "title"
+
+
+def get_sounds() -> bool:
+    """Linux only (SPEC 13.3): sounds are on unless the file says exactly `off`."""
+    return _squash(_read("sounds")) != "off"
+
+
 def read_prompt() -> str:
     """M:607-609: trailing whitespace stripped, nothing else."""
     return _WS_TAIL.sub("", _read("prompt"))

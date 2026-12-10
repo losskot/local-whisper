@@ -7,7 +7,9 @@
 
 `feed` simulates one dictation without hardware: it builds a `Controller` with the real
 pipeline, the real `RecorderProcess` on a `file:` source (the file is replayed `--speed` times
-faster than real time), the overlay model and an in-memory inserter, presses the trigger,
+faster than real time), the overlay model, the action hooks of `LW_HOME/actions.py` (when that
+file exists; their notifications are listed in the result, their keystrokes go nowhere) and an
+in-memory inserter, presses the trigger,
 waits until the file has been cut into chunks, releases the trigger, waits for the dictation
 to finish and prints one JSON line:
 
@@ -42,6 +44,7 @@ from functools import partial
 from pathlib import Path
 
 from . import config, paths, recent
+from .actions import ActionHooks
 from .controller import IDLE, Controller, MemoryInserter, Timings, default_recorder_factory
 from .log import log
 from .overlay_model import OverlayModel
@@ -108,6 +111,8 @@ async def run_feed(wav, *, lang="en", provider=None, speed=DEFAULT_SPEED, timeou
 
     overlay = OverlayModel(emit=overlay_emitted)
     sink = MemoryInserter()
+    hooks = ActionHooks(inserter=sink, notify=notes.append)     # LW_HOME/actions.py, when the file exists
+    hooks.log_startup()
     base_factory = default_recorder_factory(source=f"file:{wav}", speed=speed)
 
     def recorder_factory(out_dir, **kwargs):
@@ -118,7 +123,7 @@ async def run_feed(wav, *, lang="en", provider=None, speed=DEFAULT_SPEED, timeou
     pipeline_kwargs = {}
     if provider:
         pipeline_kwargs["backend_factory"] = override_backend_factory(provider, notes)
-    ctl = Controller(recorder_factory=recorder_factory, ui=overlay, inserter=sink,
+    ctl = Controller(recorder_factory=recorder_factory, ui=overlay, inserter=sink, hooks=hooks,
                      play_sound=lambda name, volume=None: sounds.append(name), notify=notes.append,
                      clipboard=clipboard.append, get_mic=lambda: None,
                      timings=timings or Timings(warmup_attempt_secs=5.0),

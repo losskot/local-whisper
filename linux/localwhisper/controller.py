@@ -165,12 +165,14 @@ class InsertCtx:
 class MemoryInserter:
     """An inserter that only remembers. The WAV-feed harness and the tests use it, so no
     keystroke, clipboard or window of the live session is touched. `events` is the ordered
-    record: `("insert", text, mode)` and `("enter",)`; `inserts` has `(text, mode, app)`."""
+    record: `("insert", text, mode)`, `("enter",)` and `("keystroke", mods, key)`; `inserts` has
+    `(text, mode, app)`, `keystrokes` has `(mods, key)`."""
 
     def __init__(self):
         self.events = []
         self.inserts = []
         self.enters = 0
+        self.keystrokes = []
 
     def insert(self, text, mode, app=None):
         self.inserts.append((text, mode, app))
@@ -179,6 +181,12 @@ class MemoryInserter:
     def press_enter(self):
         self.enters += 1
         self.events.append(("enter",))
+
+    def keystroke(self, mods, key):
+        """`ctx.keystroke(mods, key)` of the action hooks (SPEC 9.2); `insert.Inserter` has the
+        same method, as a coroutine function."""
+        self.keystrokes.append((list(mods), key))
+        self.events.append(("keystroke", list(mods), key))
 
     @property
     def last_text(self) -> Optional[str]:
