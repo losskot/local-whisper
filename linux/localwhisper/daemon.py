@@ -32,7 +32,9 @@ nested-session test. `--no-hotkey` does not read `/dev/input`.
 Protocol methods served (ARCHITECTURE 5 plus what T11 needs): `ping`, `state.get`, `settings.get`,
 `settings.set`, `settings.cycle`, `menu.open`, `menu.click`, `overlay.click`, `emergency_stop`,
 `last_insert`, and with `--test-hooks` `feed` and `inject`. Events pushed: `state`, `overlay`,
-`menu`, `notify`. Requests made to clients: `focus.get` (polled), `clipboard.set`, `keys.send`,
+`menu`, `notify`. The menu model and the click handling are `menu.py`; the daemon pushes a `menu`
+event on a change of the icon, after every setting change and menu click that wrote a file, when a
+dictation is added to the recent list, and on every `menu.open` (which also answers with the model). Requests made to clients: `focus.get` (polled), `clipboard.set`, `keys.send`,
 `text.type` (the shell insertion backend).
 """
 
@@ -58,6 +60,7 @@ from .controller import IDLE, Controller, MemoryInserter, Timings, default_recor
 from .focus import FocusChain, UiFocus, default_focus, signature_text
 from .insert import Inserter
 from .log import log
+from .menu import Menu, MenuError
 from .notify import TITLE, Notifier
 from .overlay_model import OverlayModel
 from .sounds import SoundPlayer
@@ -195,7 +198,8 @@ class FocusCache:
 
 class DaemonUi(OverlayModel):
     """The overlay model of the controller, plus the pushes that depend on its events: the
-    `state` event on a phase or lock change and the `menu` event when its icon changes."""
+    `state` event on a phase or lock change and the `menu` event when its icon changes or a
+    dictation joins the recent list."""
 
     def __init__(self, daemon):
         super().__init__(emit=daemon.emit_overlay)
@@ -208,6 +212,9 @@ class DaemonUi(OverlayModel):
     def lock_changed(self, locked):
         super().lock_changed(locked)
         self._daemon.push_state()
+
+    def recent_changed(self):
+        self._daemon.push_menu()
 
 
 # ================================================================ the daemon
@@ -233,6 +240,7 @@ class Daemon:
         self.controller = None
         self.ui = None
         self.hooks = None
+        self.menu = None
         self.inserter = None            # the InserterSwitch
         self.memory = None              # the in-memory sink
         self.real_inserter = None
@@ -299,6 +307,9 @@ class Daemon:
         self.inserter = InserterSwitch(self.memory if opts.inserter_kind() == "memory" else self.real_inserter,
                                        self.clipboard_log.append)
         self.hooks = ActionHooks(inserter=self.inserter, notify=self.notify)
+        self.menu = Menu(is_recording=lambda: bool(self.controller and self.controller.is_recording),
+                         paste=self._paste_recent, notify=self.notify, emergency_stop=lambda: self.controller.emergency_stop(),
+                         reload_actions=self.hooks.reload)
 
         self.spec = hotkey.load_spec()
         self.tracker = hotkey.HoldTracker(self.spec, config.load_api_config().get(
@@ -336,7 +347,7 @@ class Daemon:
         log(f"loaded (trigger={self.spec}, lang={config.get_lang()}, output={config.get_output_mode()}, "
             f"model={config.get_model_name()}, mic={config.get_mic_label()})")
         self.notify(self.loaded_text(actions_on))
-        self._last_icon = self.menu_model()["icon"]
+        self._last_icon = self.menu.icon()
         self._push_state()
 
     def loaded_text(self, actions_on) -> str:
@@ -378,6 +389,8 @@ class Daemon:
                     await asyncio.wait_for(rec.wait(), RECORDER_EXIT_SECS)
                 except TimeoutError:
                     log("daemon: the recorder did not exit in time")
+        if self.menu is not None:
+            self.menu.shutdown()
         if self.ui is not None:
             self.ui.shutdown()
         if self.server is not None:
@@ -436,19 +449,11 @@ class Daemon:
                 "jobs": s["jobs"], "phase": s["phase"], "trigger_label": self.spec.label}
 
     def menu_model(self) -> dict:
-        """The menu of SPEC 11.2. Only the header, `Reload Actions` and `Emergency Stop` exist
-        until the menu module (T13) replaces this body with the full structure."""
-        recording = bool(self.controller and self.controller.is_recording)
-        return {"icon": "recording" if recording else "idle",
-                "items": [{"id": "status", "type": "header", "title": "● Recording..." if recording else "Idle",
-                           "disabled": True},
-                          {"id": "separator:1", "type": "separator"},
-                          {"id": "actions:reload", "type": "item", "title": "Reload Actions"},
-                          {"id": "separator:2", "type": "separator"},
-                          {"id": "emergency", "type": "item", "title": "Emergency Stop"}]}
+        """The menu of SPEC 11.2 (`menu.py` describes the shape)."""
+        return self.menu.build()
 
-    def menu_event(self) -> dict:
-        return {"t": "menu", **self.menu_model()}
+    def menu_event(self, model=None) -> dict:
+        return {"t": "menu", **(model if model is not None else self.menu_model())}
 
     def snapshot(self) -> list:
         """What a client gets right after its hello."""
@@ -468,14 +473,14 @@ class Daemon:
 
     push_state = _push_state
 
-    def push_menu(self):
-        event = self.menu_event()
+    def push_menu(self, model=None):
+        event = self.menu_event(model)
         self._last_icon = event["icon"]
         self.server.broadcast(event)
 
     def phase_changed(self):
         self._push_state()
-        if self.controller is not None and self.menu_model()["icon"] != self._last_icon:
+        if self.controller is not None and self.menu is not None and self.menu.icon() != self._last_icon:
             self.push_menu()
 
     def _on_hello(self, client):
@@ -508,7 +513,7 @@ class Daemon:
         reg("settings.get", self._settings_get)
         reg("settings.set", self._settings_set)
         reg("settings.cycle", self._settings_cycle)
-        reg("menu.open", lambda client, params: self.menu_model())
+        reg("menu.open", self._menu_open)
         reg("menu.click", self._menu_click)
         reg("overlay.click", self._overlay_click)
         reg("emergency_stop", self._emergency_stop)
@@ -558,19 +563,33 @@ class Daemon:
         log(f"settings: {key} = {value}")
         self.push_menu()
 
+    def _menu_open(self, client, params):
+        """A client opens the menu: it gets a model built now (the Mac builds it lazily on open)
+        and every client with the capability gets the same as a `menu` event."""
+        model = self.menu_model()
+        self.push_menu(model)
+        return model
+
     def _menu_click(self, client, params):
         return self.menu_click(params.get("id"))
 
     def menu_click(self, item_id) -> bool:
-        """A click on a menu item. Only `emergency` and `actions:reload` are handled until the
-        menu module (T13) takes this over."""
-        if item_id == "emergency":
-            self.controller.emergency_stop()
-        elif item_id == "actions:reload":
-            self.hooks.reload()
-        else:
-            raise UiRequestFailed(f"unknown menu item {item_id!r}")
+        """A click on a menu item (`menu.Menu.click`); a click that wrote a settings file pushes
+        the new menu, as the Mac calls `updateMenuBar()` after it."""
+        try:
+            changed = self.menu.click(item_id)
+        except MenuError as exc:
+            raise UiRequestFailed(str(exc)) from None
+        if changed:
+            self.push_menu()
         return True
+
+    async def _paste_recent(self, text):
+        """`recent:<n>` of the menu: paste into whatever is focused now. The focus is asked of
+        the client again, because the poll behind `focus_target()` can be half a second old and
+        the menu has just been open; it decides between Ctrl+V and the terminal chord."""
+        await self.focus_cache.refresh()
+        await self.inserter.insert(text, "paste", self.controller.current_focus())
 
     def _overlay_click(self, client, params):
         target, phase = params.get("target"), params.get("phase")

@@ -21,6 +21,7 @@ API_MODEL = "API"                 # sentinel stored in the `model` file (M:45)
 DEFAULT_MODEL = "medium"          # M:82
 DEFAULT_TRIGGER = "rightctrl"
 SYSTEM_DEFAULT_MIC = "System Default"
+WAKE_WORDS = ("hey_mycroft", "hey_jarvis", "hey_rhasspy")     # M:2482, `alexa` is left out on purpose (SPEC 12)
 
 _WS = " \t\n\r\f\v"               # Lua %s in the C locale
 _WS_RUN = re.compile(r"[ \t\n\r\f\v]+")
@@ -200,20 +201,23 @@ def list_mics() -> list:
     return parse_pw_dump(done.stdout) if done.returncode == 0 else []
 
 
-def get_mic():
+def get_mic(mics=None):
     """PipeWire node.name of the pinned microphone, None for "System Default".
-    A saved name that is not connected counts as unset (M:294-299)."""
+    A saved name that is not connected counts as unset (M:294-299). `mics` is a device list
+    already fetched with `list_mics()`, so a caller that needs several answers asks pw-dump once."""
     saved = _squash(_read("mic"))
     if not saved:
         return None
-    return saved if any(m["name"] == saved for m in list_mics()) else None
+    devices = list_mics() if mics is None else mics
+    return saved if any(m["name"] == saved for m in devices) else None
 
 
-def get_mic_label() -> str:
-    pinned = get_mic()
+def get_mic_label(mics=None) -> str:
+    devices = list_mics() if mics is None else mics
+    pinned = get_mic(devices)
     if pinned is None:
         return SYSTEM_DEFAULT_MIC
-    for mic in list_mics():
+    for mic in devices:
         if mic["name"] == pinned:
             return mic["description"]
     return SYSTEM_DEFAULT_MIC
@@ -241,6 +245,24 @@ def get_trigger_spec() -> str:
         return "+".join(names)
     log(f"trigger: invalid trigger {raw!r} - using {DEFAULT_TRIGGER}")
     return DEFAULT_TRIGGER
+
+
+# ------------------------------------------------------------------- voice trigger settings
+
+def get_wake_enabled() -> bool:
+    """M:2535: the `wake` file says exactly `on`."""
+    return _squash(_read("wake")) == "on"
+
+
+def get_wake_word() -> str:
+    """M:2538-2543: the saved word when it is one of WAKE_WORDS, else the first."""
+    saved = _squash(_read("wake-model"))
+    return saved if saved in WAKE_WORDS else WAKE_WORDS[0]
+
+
+def get_wake_word_label() -> str:
+    """M:2545: the word with spaces instead of underscores (`hey mycroft`)."""
+    return get_wake_word().replace("_", " ")
 
 
 # ------------------------------------------------------------------- api.json
@@ -406,6 +428,19 @@ def set_mic(value) -> str:
     if any(c in _WS for c in value):
         raise ValueError(f"invalid device name {value!r}")
     _write("mic", value)
+    return value
+
+
+def set_wake_enabled(on) -> str:
+    value = "on" if on else "off"
+    _write("wake", value)
+    return value
+
+
+def set_wake_word(value) -> str:
+    if value not in WAKE_WORDS:
+        raise ValueError(f"unsupported wake word {value!r}")
+    _write("wake-model", value)
     return value
 
 

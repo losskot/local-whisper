@@ -1,0 +1,193 @@
+[
+ {
+  "id": 0,
+  "type": "PipeWire:Interface:Core",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "props": {
+    "core.name": "pipewire-0"
+   }
+  }
+ },
+ {
+  "id": 30,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "suspended",
+   "props": {
+    "factory.name": "support.node.driver",
+    "node.name": "Dummy-Driver",
+    "object.id": 30,
+    "object.serial": 30
+   }
+  }
+ },
+ {
+  "id": 52,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "suspended",
+   "props": {
+    "device.api": "alsa",
+    "factory.name": "api.alsa.seq.bridge",
+    "media.class": "Midi/Bridge",
+    "node.name": "Midi-Bridge",
+    "object.id": 52,
+    "object.serial": 52,
+    "priority.session": 100
+   }
+  }
+ },
+ {
+  "id": 35,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "suspended",
+   "props": {
+    "alsa.card": 1,
+    "api.alsa.pcm.stream": "playback",
+    "audio.channels": 2,
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.sink",
+    "media.class": "Audio/Sink",
+    "node.description": "Ryzen HD Audio Controller Analog Stereo",
+    "node.name": "alsa_output.pci-0000_c5_00.6.analog-stereo",
+    "node.nick": "SN6186 Analog",
+    "object.id": 35,
+    "object.serial": 59,
+    "priority.session": 1009
+   }
+  }
+ },
+ {
+  "id": 49,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "suspended",
+   "props": {
+    "alsa.card": 1,
+    "api.alsa.pcm.stream": "capture",
+    "audio.channels": 2,
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.source",
+    "media.class": "Audio/Source",
+    "node.description": "Ryzen HD Audio Controller Analog Stereo",
+    "node.name": "alsa_input.pci-0000_c5_00.6.analog-stereo",
+    "node.nick": "SN6186 Analog",
+    "object.id": 49,
+    "object.serial": 60,
+    "priority.session": 2009
+   }
+  }
+ },
+ {
+  "id": 91,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "running",
+   "props": {
+    "alsa.card": 2,
+    "api.alsa.pcm.stream": "playback",
+    "audio.channels": 2,
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.sink",
+    "media.class": "Audio/Sink",
+    "node.description": "AB13X Headset Adapter Digital Stereo (IEC958)",
+    "node.name": "alsa_output.usb-Generic_AB13X_USB_Audio_00000000000000-00.iec958-stereo",
+    "node.nick": "AB13X USB Audio",
+    "object.id": 91,
+    "object.serial": 113627,
+    "priority.session": 1108
+   }
+  }
+ },
+ {
+  "id": 72,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "suspended",
+   "props": {
+    "alsa.card": 2,
+    "api.alsa.pcm.stream": "capture",
+    "audio.channels": 1,
+    "device.api": "alsa",
+    "factory.name": "api.alsa.pcm.source",
+    "media.class": "Audio/Source",
+    "node.description": "AB13X Headset Adapter Mono",
+    "node.name": "alsa_input.usb-Generic_AB13X_USB_Audio_00000000000000-00.mono-fallback",
+    "node.nick": "AB13X USB Audio",
+    "object.id": 72,
+    "object.serial": 113628,
+    "priority.session": 2100
+   }
+  }
+ },
+ {
+  "id": 106,
+  "type": "PipeWire:Interface:Node",
+  "version": 3,
+  "permissions": [
+   "r",
+   "w",
+   "x",
+   "m"
+  ],
+  "info": {
+   "state": "idle",
+   "props": {
+    "media.class": "Stream/Output/Audio",
+    "node.name": "speech-dispatcher-dummy",
+    "object.id": 106,
+    "object.serial": 196825
+   }
+  }
+ }
+]

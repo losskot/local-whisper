@@ -234,15 +234,25 @@ def test_signal_mid_stream_flushes_the_partial_chunk(tmp_path, sig):
 
 
 def test_a_second_signal_does_not_abort_the_flush(tmp_path):
+    out = tmp_path / "rec"
     wav = tmp_path / "long.wav"
     pattern_wav(wav, 20)
-    proc = spawn(tmp_path / "rec", "--source", "file:" + str(wav), "--speed", "8")
+    proc = spawn(out, "--source", "file:" + str(wav), "--speed", "8")
     proc.until("chunk 0 ")
     proc.send_signal(signal.SIGINT)
     proc.send_signal(signal.SIGTERM)
     lines, err = proc.finish()
-    assert proc.returncode == 0, err
+    # The two sends are separate system calls. When the test process is descheduled between them for a few
+    # milliseconds (a loaded machine) the recorder has already flushed, printed CAPTURED and is in interpreter
+    # shutdown, where Python has put the default SIGTERM action back and the late signal ends it with -SIGTERM
+    # (measured: a 2 to 10 ms gap gives -15 every time). That is not an aborted flush, so what is asserted is
+    # the flush itself: the CAPTURED line, a whole last chunk, no `.part` file, and an exit status of 0 or the
+    # late SIGTERM.
+    assert proc.returncode in (0, -signal.SIGTERM), err
     assert lines[-1].startswith("CAPTURED ")
+    sizes = chunk_sizes(out)
+    assert abs(sum(sizes) - captured_of(lines) * 16000) <= 8
+    assert not list(out.glob("*.part"))
 
 
 def test_a_signal_before_any_audio_exits_cleanly(tmp_path):

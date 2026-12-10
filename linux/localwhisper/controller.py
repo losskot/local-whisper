@@ -102,6 +102,7 @@ class Ui:
     progress_changed()     submitted or transcribed seconds moved (from the pipeline)
     progress_full()        both bars to the full scale (from the pipeline)
     hide_progress_bar()    the three bars to alpha 0 (from the pipeline)
+    recent_changed()       a dictation was added to the recent list (the menu lists it)
     attach(controller)     optional: called once by the controller, so a model can read the
                            pipeline's progress counters (`overlay_model.OverlayModel` does)
     """
@@ -117,6 +118,7 @@ class Ui:
     def progress_changed(self): ...
     def progress_full(self): ...
     def hide_progress_bar(self): ...
+    def recent_changed(self): ...
 
 
 @dataclass
@@ -434,6 +436,11 @@ class Controller:
         if sig is None:
             return None
         return sig if isinstance(sig, str) else str(sig)
+
+    def current_focus(self):
+        """The focus signature of what is focused now, None when unknown: for callers outside the
+        dictation flow (the menu pastes a recent dictation into it)."""
+        return self._focus_now()
 
     def capture_active_app(self):
         """captureActiveApp (M:751): the app focused at the start of the warm-up attempt."""
@@ -888,6 +895,7 @@ class Controller:
 
         recent.add({"text": ctx.original_text, "time": int(time.time()), "inserted": ctx.inserted,
                     "app": self.captured_app_name or "?"})
+        self._ui("recent_changed")
 
         display = final_text
         if lang:
