@@ -31,6 +31,7 @@ NOW = 1_700_000_000
 STRIP = (420, 28)
 GAP = 20                                    # px between the panel and the strip (SPEC 10.1)
 BG, ORANGE, GRAYBLUE, GRAY = (237, 237, 242), (255, 89, 38), (122, 161, 189), (158, 158, 163)
+SHELL_CAPS = ["overlay", "menu", "notify", "clipboard", "keys", "type", "focus"]       # T16 added the last five
 
 EVENT = {"t": "overlay", "visible": True, "text": "Transcribing...", "timer": "0:07", "dot": True,
          "bars": {"rec": 0.5, "sub": 0.25, "done": 0.1}}
@@ -123,7 +124,7 @@ def test_extension_connects_and_says_hello(ui):
     assert hello["t"] == "hello" and hello["client"] == "shell" and hello["proto"] == 1
     assert {"overlay", "menu"} <= set(hello["caps"])
     state = ui.state()
-    assert state["hellos"] == 1 and state["daemon"] == "fake-1" and set(state["caps"]) == {"overlay", "menu"}
+    assert state["hellos"] == 1 and state["daemon"] == "fake-1" and state["caps"] == SHELL_CAPS
     assert state["socket"] == str(ui.fake.path)
     assert [c[1] for c in ui.fake.clients()] == ["shell"]
 
@@ -492,7 +493,7 @@ def test_disable_removes_every_actor_timer_and_socket_and_enable_restores_one_of
     state = ui.probe.wait_state(lambda s: s["connected"] and s["overlay"]["visible"], what="re-enabled and drawn from the snapshot")
     assert count_ui(ui.shell) == {"button": True, "overlay": 1}
     assert state["hellos"] == 1                                                           # a fresh client, a fresh count
-    assert json.dumps(state["caps"]) == json.dumps(["overlay", "menu"])
+    assert json.dumps(state["caps"]) == json.dumps(SHELL_CAPS)
 
 
 def test_shell_shutdown_with_a_pulsing_overlay_and_open_menu_logs_nothing_critical(ui):
@@ -570,7 +571,7 @@ def test_extension_works_against_the_real_ui_server_and_overlay_model(make_neste
         probe = ExtensionProbe(shell)
         probe.wait_state(lambda s: s["connected"], what="handshake with the real server")
         assert server.client_with("overlay") is not None and server.client_with("menu") is not None
-        assert [c.kind for c in server.clients] == ["shell"] and server.clients[0].caps == {"overlay", "menu"}
+        assert [c.kind for c in server.clients] == ["shell"] and server.clients[0].caps == set(SHELL_CAPS)
         assert [i.get("title") for i in probe.state()["button"]["items"]][:3] == ["Idle", None, "Language: EN"]
 
         loop.call(overlay.show_overlay)

@@ -3,9 +3,10 @@
 //   * a client of the daemon's UI socket (client.js) that reconnects every 2 s,
 //   * the overlay strip (overlay.js) drawn from the `overlay` events,
 //   * the panel button and menu (indicator.js) drawn from the `menu` and `state` events,
-//   * the requests the daemon may make of it, registered on the client with `registerRequest`
-//     (none in this version of the file; the key, clipboard, typing and focus handlers of the
-//     insertion backend are added there, and the hello announces them by itself).
+//   * the requests the daemon makes of it, registered on the client with `registerRequest`: the four
+//     primitives of the `shell` insertion backend (inject.js: clipboard.set, keys.send, text.type; and
+//     focus.get from focus.js); the hello announces their capabilities by itself,
+//   * the `notify` events, shown with Main.notify.
 //
 // Every failure is logged with console.error and contained: the Shell never sees an exception
 // from this extension, and disable() removes every actor, timer, signal handler and socket.
@@ -17,11 +18,13 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {UiClient} from './client.js';
 import {focusInfo} from './focus.js';
+import {Injector} from './inject.js';
 import {Indicator} from './indicator.js';
 import {OverlayView} from './overlay.js';
 import {TestHook} from './testhook.js';
 
-const BASE_CAPS = ['overlay', 'menu'];
+// `clipboard`, `keys`, `type` and `focus` are announced by the handlers registered in enable().
+const BASE_CAPS = ['overlay', 'menu', 'notify'];
 
 /** $LW_RUNTIME_DIR or $XDG_RUNTIME_DIR, then local-whisper/ui.sock (paths.py in the daemon). */
 function socketPath() {
@@ -43,6 +46,7 @@ export default class LocalWhisperExtension extends Extension {
         this._client = null;
         this._overlay = null;
         this._indicator = null;
+        this._injector = null;
         this._hook = null;
         this._events = 0;
         try {
@@ -59,6 +63,9 @@ export default class LocalWhisperExtension extends Extension {
                 onActivate: id => this._menuActivated(id),
             });
             Main.panel.addToStatusArea(this.uuid, this._indicator);
+            this._injector = new Injector();
+            this._injector.warm();
+            this._registerRequests(this._injector);
             if (GLib.getenv('LW_TEST') === '1')
                 this._hook = new TestHook(() => this._describe());
             this._client.start();
@@ -70,9 +77,12 @@ export default class LocalWhisperExtension extends Extension {
 
     disable() {
         const client = this._client, hook = this._hook, overlay = this._overlay, indicator = this._indicator;
-        this._client = this._hook = this._overlay = this._indicator = null;
+        const injector = this._injector;
+        this._client = this._hook = this._overlay = this._indicator = this._injector = null;
         if (client)
             contained('stopping the client', () => client.stop());
+        if (injector)
+            contained('stopping the key injector', () => injector.destroy());
         if (hook)
             contained('removing the test hook', () => hook.destroy());
         if (overlay)
@@ -96,10 +106,18 @@ export default class LocalWhisperExtension extends Extension {
         case 'state':
             this._indicator?.setIcon(msg.recording ? 'recording' : 'idle');
             break;
+        case 'notify':
+            this._notify(msg);
+            break;
         default:
-            // `notify` is not announced yet; anything else is a newer daemon's event
+            // a newer daemon's event
             break;
         }
+    }
+
+    _notify(msg) {
+        const title = typeof msg.title === 'string' && msg.title ? msg.title : 'local-whisper';
+        Main.notify(title, typeof msg.body === 'string' ? msg.body : '');
     }
 
     _onConnection(up) {
@@ -108,6 +126,14 @@ export default class LocalWhisperExtension extends Extension {
         this._overlay?.hide();
         this._indicator?.setModel(null);
         this._indicator?.setIcon('idle');
+    }
+
+    /** The daemon's requests (ARCHITECTURE 5). A handler that throws or rejects is answered with an error. */
+    _registerRequests(injector) {
+        this._client.registerRequest('clipboard.set', 'clipboard', params => injector.setClipboard(params));
+        this._client.registerRequest('keys.send', 'keys', params => injector.sendKeys(params));
+        this._client.registerRequest('text.type', 'type', params => injector.typeText(params));
+        this._client.registerRequest('focus.get', 'focus', () => focusInfo());
     }
 
     // ------------------------------------------------------------ extension -> daemon
