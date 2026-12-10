@@ -1,0 +1,60 @@
+# Whisper outputs that mean "there was no speech". textproc.is_noise() drops a segment
+# or a whole dictation whose text equals one of these lines. Case, punctuation and
+# yo/ye are ignored; the match is on the whole text, never on a part of it. This is
+# an extension of the Mac list (SPEC 7.2); the Mac inserts these strings.
+#
+# One phrase per line. A line starting with "re:" is a case-insensitive regular
+# expression that must match the whole text. "#" starts a comment line. Your own
+# additions go into ~/.local-whisper/hallucinations.txt (same format), which is read
+# on every use.
+#
+# Origin: strings the bare whisper-server (large-v3-turbo) returned for 5 s of silence
+# and of quiet noise in ru, uk and en, and the whole-text list of the archive proxy
+# (srv/whisper/hallucinations/whole.txt) without the everyday single words people do
+# dictate ("thanks", "so", "the", "спасибо", "поехали", "песня", "смех").
+
+# observed on silence and noise
+продолжение следует
+дякую за перегляд
+дякую
+
+# en
+so let s go
+amara org
+subtitles by the amara org community
+
+# ru
+все спасибо
+спасибо за просмотр
+до новых встреч
+девушки отдыхают
+субтитры
+re:(?:весел|спокойн|грустн|лирическ|динамичн|таинственн|торжественн|интригующ|напряженн|напряжённ|печальн|тревожн)\w+ (?:музыка|мелодия)
+музыкальная заставка
+перестрелка
+гудок поезда
+рев мотора
+шум двигателя
+сигнал автомобиля
+лай собак
+лай собаки
+пес лает
+кашель
+выстрелы
+шум дождя
+по громкоговорителю
+взрыв
+шум мотора
+плеск воды
+гудок автомобиля
+по тв
+аплодисменты
+городской шум
+стук в дверь
+полицейская сирена
+звонок в дверь
+re:а{5,}
+
+# uk
+дякую за вашу підтримку
+звуки вибухів

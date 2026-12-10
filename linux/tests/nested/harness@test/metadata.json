@@ -1,0 +1,7 @@
+{
+  "uuid": "harness@test",
+  "name": "local-whisper test harness",
+  "description": "Test-only: turns on unsafe mode so org.gnome.Shell.Eval and Screenshot work over D-Bus. Load it only in the nested session of tests/nested.",
+  "shell-version": ["50"],
+  "version": 1
+}
