@@ -1,0 +1,9 @@
+#!/bin/sh
+# Test stub for gnome-extensions: records its arguments and never talks to GNOME Shell.
+# `list` prints local-whisper@local only when LW_STUB_EXT_KNOWN=1, as a Shell that has loaded it
+# would; every other command succeeds silently. LW_STUB_LOG names the call log (none when unset).
+[ -n "${LW_STUB_LOG:-}" ] && printf 'gnome-extensions %s\n' "$*" >>"$LW_STUB_LOG"
+if [ "${1:-}" = "list" ] && [ "${LW_STUB_EXT_KNOWN:-}" = "1" ]; then
+  echo "local-whisper@local"
+fi
+exit 0

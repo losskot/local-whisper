@@ -1,0 +1,10 @@
+#!/bin/sh
+# Test stub for systemctl: records its arguments and does nothing. It never talks to systemd, so a
+# script under test cannot reload, start, stop or enable anything on the real user manager.
+# LW_STUB_LOG names the file that receives one line per call (no log when unset).
+[ -n "${LW_STUB_LOG:-}" ] && printf 'systemctl %s\n' "$*" >>"$LW_STUB_LOG"
+case " $* " in
+  *" is-active "*) echo inactive; exit 3 ;;
+  *" is-enabled "*) echo disabled; exit 1 ;;
+esac
+exit 0
