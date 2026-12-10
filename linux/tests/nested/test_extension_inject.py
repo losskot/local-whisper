@@ -32,7 +32,7 @@ from localwhisper import config, paths
 from localwhisper.daemon import Daemon, Options
 from localwhisper.focus import Signature
 from tests.nested import shellharness as H
-from tests.nested.extprobe import EXTENSION
+from tests.nested.extprobe import EXTENSION, without_shell_shutdown_noise
 from tests.nested.fake_daemon import FakeDaemon, FakeError
 
 pytestmark = pytest.mark.nested
@@ -98,8 +98,8 @@ def log_problems(shell_logs):
     """Lines of the nested shell's stderr that report a GLib or JavaScript problem or an error of this
     extension (its own notes are `-Message` lines and are not problems)."""
     text = (shell_logs / "run.err").read_text(errors="replace")
-    return [line for line in text.splitlines()
-            if re.search(r"Gjs-CRITICAL|JS ERROR|\[local-whisper\]", line) and "-Message" not in line]
+    return without_shell_shutdown_noise([line for line in text.splitlines()
+                                         if re.search(r"Gjs-CRITICAL|JS ERROR|\[local-whisper\]", line) and "-Message" not in line])
 
 
 def virtual_keyboards(shell):
@@ -458,3 +458,39 @@ def test_lwctl_feed_through_the_real_daemon_pastes_and_types_into_the_nested_win
         loop.run(daemon.stop())
         loop.close()
     assert log_problems(shell.logs) == []
+
+
+def test_type_mode_pastes_cyrillic_and_still_types_ascii_through_the_real_daemon_and_the_shell_backend(make_nested_shell, lw_dirs):
+    """Mutter drops the key symbols of a layout it does not have (the single `us` layout of the nested
+    session has no Cyrillic) while `text.type` answers `typed: 6`, so the daemon sends a text with a
+    non-ASCII character through the clipboard and Ctrl+V in `type` mode. The window must hold the
+    whole Cyrillic text, and ASCII must still be typed by key symbols."""
+    runner = RefusingRunner()
+    daemon = Daemon(Options(test_hooks=True, hotkey=False, inserter="real", fallback_ui=False), runner=runner,
+                    focus_active_secs=0.05, focus_idle_secs=0.2)
+    loop = LoopThread()
+    try:
+        loop.run(daemon.start())
+        shell = make_nested_shell(extensions=[EXTENSION], extra_env={"LW_TEST": "1", "LW_RUNTIME_DIR": str(lw_dirs.runtime)})
+        wait_until(lambda: loop.call(lambda: all(daemon.server.client_with(c) for c in ("clipboard", "keys", "type"))),
+                   20, "the extension to connect with every capability")
+        win = shell.start_testwin()
+        win.wait_for(lambda ls: "FOCUS in" in ls, 10)
+        inserter = daemon.real_inserter
+
+        before = len(win.lines())
+        assert loop.run(inserter.insert(CYRILLIC, "type", TESTWIN_CLASS)) == "shell"
+        win.wait_for(lambda ls: win.text() == CYRILLIC, 15)
+        assert clipboard(shell, "CLIPBOARD") == CYRILLIC
+        events = key_events(win, before)
+        assert [e[:2] for e in events[:4]] == [("press", CTRL), ("press", V), ("release", V), ("release", CTRL)]
+        assert "insert: type mode - 11 of 13 characters are not ASCII" in paths.log_file().read_text(errors="replace")
+
+        assert loop.run(inserter.insert(" ok", "type", TESTWIN_CLASS)) == "shell"
+        win.wait_for(lambda ls: win.text() == CYRILLIC + " ok", 15)
+        assert "insert: type via shell (3 chars)" in paths.log_file().read_text(errors="replace")
+        assert runner.calls == [], "an external insertion command ran"
+    finally:
+        loop.run(daemon.stop())
+        loop.close()
+    assert [p for p in log_problems(shell.logs) if "beyond Latin-1" not in p] == []

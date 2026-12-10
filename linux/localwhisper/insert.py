@@ -24,11 +24,14 @@ unhealthy and skipped for 30 s, then tried again:
 
 The paste chord is sent as evdev key codes, so it is the same under the `us` and `ua` layouts:
 Ctrl+V, Ctrl+Shift+V for terminals, Shift+Insert from `~/.local-whisper/paste_rules`.
-`type` mode types through the extension (best effort: characters the layout cannot produce may
-be dropped, and then the whole text is also put on the clipboard); without the extension it
-uses `ydotool type` for ASCII and a clipboard paste for anything else. `ydotool type` produces
-US-layout characters, so under the `ua` layout ASCII typing comes out as Cyrillic (ARCHITECTURE
-3.3, ydotool issue 249); `paste` is the mode to use there.
+`type` mode: a text with any non-ASCII character is inserted through the paste path (clipboard
+and chord) and the log says so, because mutter silently drops a key symbol the active layout lacks
+(Cyrillic under `us` arrives as nothing while the extension still answers `typed: 6`) and
+`ydotool type` sends US-layout codes. Pure ASCII is typed through the extension, or through
+`ydotool type` without it; when the extension's `typed` count is lower than the number of characters
+it is meant to send (`typeable_count`), the text is pasted instead and the log says so. `ydotool
+type` under the `ua` layout still comes out as Cyrillic (ARCHITECTURE 3.3, ydotool issue 249) and the
+extension cannot report what the layout dropped, so `paste` stays the dependable mode.
 
 UI duck type (`ui`, supplied by the daemon): `ui.client_with(cap)` returns the connected client
 that announced capability `cap` (`clipboard`, `keys`, `type`) or None; `await client.request(method,
@@ -241,6 +244,12 @@ def ydotool_key_argv(codes):
 
 def ydotool_type_argv(text):
     return ["ydotool", "type", "--", text]
+
+
+def typeable_count(text) -> int:
+    """How many characters of `text` the extension's `text.type` sends (`typed` of its reply):
+    every character except the control characters other than Tab and Newline (inject.js `keyvalFor`)."""
+    return sum(1 for ch in text if ch in "\t\n" or not (ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0))
 
 
 # ---------------------------------------------------------------- backends
@@ -470,26 +479,29 @@ class Inserter:
         return await self._left_on_clipboard(text)
 
     async def _type(self, text, app):
+        if not text.isascii():
+            beyond = sum(1 for ch in text if ord(ch) > 0x7f)
+            log(f"insert: type mode - {beyond} of {len(text)} characters are not ASCII and typing sends "
+                "the key symbols of the active layout - using paste instead")
+            return await self._paste(text, app)
         shell = self.shell
         if shell.supports("type") and self._health[shell.name].usable():
+            expected = typeable_count(text)
             try:
                 typed = await self._timed(shell.type_text(text), 0.01 * len(text))
-                if typed <= 0:
-                    raise BackendError("typed 0 characters")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._fail(shell, exc)
             else:
                 self._worked(shell)
-                if typed < len(text):
-                    log(f"insert: type via shell typed {typed} of {len(text)} characters - text also put on the clipboard")
-                    await self._copy_quietly(text)
-                else:
+                if typed >= expected:
                     log(f"insert: type via shell ({len(text)} chars)")
-                return shell.name
+                    return shell.name
+                log(f"insert: type via shell delivered {typed} of {expected} characters - using paste instead")
+                return await self._paste(text, app)
         ydotool = self.ydotool
-        if text.isascii() and self._health[ydotool.name].usable():
+        if self._health[ydotool.name].usable():
             try:
                 await self._timed(ydotool.type_text(text), 0.025 * len(text))
             except asyncio.CancelledError:
@@ -543,12 +555,6 @@ class Inserter:
         self._tell(self.COPIED_TEXT)
         log(f"insert: no backend could send the paste keys - text left on the clipboard via {how}")
         raise InsertError(f"no backend could send the paste keys; text copied via {how}")
-
-    async def _copy_quietly(self, text):
-        try:
-            await self._copy(text)
-        except InsertError as exc:
-            log(f"insert: clipboard copy failed ({exc})")
 
     async def _copy_logged(self, text):
         try:

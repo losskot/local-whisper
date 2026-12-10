@@ -26,7 +26,7 @@ LINUX_TERMINAL = "gnome-terminal-server"    # its Linux counterpart
 @pytest.fixture(scope="module")
 def lua():
     if not lo.commit_available():
-        pytest.skip(f"commit {lo.MAC_COMMIT} is not in this repository")
+        pytest.skip(f"reference Lua not available: needs git history with {lo.MAC_COMMIT}")
     state = lo.text_state()
     yield state
     state.close()

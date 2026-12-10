@@ -342,7 +342,7 @@ class PipelineManager:
                 self.clipboard(queued)
             except Exception as exc:
                 log(f"pipeline: clipboard sink failed ({exc.__class__.__name__}: {exc})")
-        log(f"pipeline: a finished dictation was still queued - handed to the clipboard: '{queued}'")
+        log(f"pipeline: a finished dictation was still queued - handed to the clipboard: '{queued}'", private=True)
         return queued
 
     def discard(self, job):
@@ -538,9 +538,9 @@ class PipelineManager:
         if detected is None and job.language == "auto" and text:
             detected = "auto"
         if text and not self.is_noise(text):
-            log(f"{prefix} accepted: '{text[:120]}'")
+            log(f"{prefix} accepted: '{text[:120]}'", private=True)
         else:
-            log(f"{prefix} REJECTED (empty or hallucination): '{text[:80]}'")
+            log(f"{prefix} REJECTED (empty or hallucination): '{text[:80]}'", private=True)
             text = ""
         return text, detected
 
@@ -587,7 +587,7 @@ class PipelineManager:
         job.inserted = True
         parts = [job.results.get(n, "") for n in range(1, job.total + 1)]
         final = normalize_text(" ".join(p for p in parts if p))
-        log(f"pipeline: gen {job.gen} finalized {job.total} seg(s): '{final}'")
+        log(f"pipeline: gen {job.gen} finalized {job.total} seg(s): '{final}'", private=True)
         self.pipe_cleanup(job)
         error = self._failure(job, final)
 

@@ -649,8 +649,9 @@ def test_an_emergency_stop_during_a_hook_stops_the_side_effects_it_would_start_l
                 while not os.path.exists({str(flag)!r}):
                     time.sleep(0.01)
                 outcome = [ctx.keystroke(["ctrl"], "a"), ctx.launch_app("Firefox"), ctx.run_shell("echo hi").kind]
-                with open({str(result)!r}, "w") as f:
+                with open({str(result) + ".tmp"!r}, "w") as f:
                     f.write(repr(outcome))
+                os.replace({str(result) + ".tmp"!r}, {str(result)!r})          # the test sees the whole file or none
         """, launcher=lambda name: True)
         task = rig.ctl.insert_transcribed_text("Hello there.", "en", None)
         try:

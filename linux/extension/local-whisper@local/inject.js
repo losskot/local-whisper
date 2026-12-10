@@ -19,6 +19,8 @@
 // under `us` is dropped (verified in the nested session, tests/nested/test_extension_inject.py), and so
 // is Latin under `ua`. `typed` is the number of characters sent, because nothing in the Shell API says
 // which of them the layout had; a character beyond Latin-1 is logged so the loss is not silent.
+// The daemon (insert.py) does not rely on it for non-ASCII text: in `type` mode such a text goes
+// through clipboard.set and keys.send, and `text.type` is only asked for ASCII.
 //
 // Nothing here blocks the compositor: a sequence is a chain of promises with a short GLib timer between
 // events, sequences run one after the other, and a failure rejects the promise (the client turns that

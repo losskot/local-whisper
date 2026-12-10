@@ -50,7 +50,9 @@ def _text(cr, item):
     layout.set_font_description(font)
     layout.set_width(int(item.w * Pango.SCALE))
     layout.set_alignment(_ALIGN[item.align])
-    layout.set_ellipsize(Pango.EllipsizeMode.END)  # the Linux widget ellipsizes at the end (SPEC 10.2)
+    # The Mac word-wraps this text in the same box and its 28 px strip shows only the first line: the start of a long
+    # text is visible, the end (and the ` [XX]` tag) is not. One line cut at the end shows the same (SPEC 10.2).
+    layout.set_ellipsize(Pango.EllipsizeMode.END)
     layout.set_height(-1)                          # one line
     layout.set_single_paragraph_mode(True)
     layout.set_text(item.text, -1)

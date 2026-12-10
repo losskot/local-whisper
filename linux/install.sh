@@ -26,8 +26,8 @@ Usage: install.sh [--no-start] [--enable] [-h|--help]
   (no option)  install the files and reload the systemd user manager. If the running GNOME
                Shell already knows the extension, `gnome-extensions enable` is run for it.
                The unit is neither enabled nor started.
-  --no-start   touch nothing in the running session: no gnome-extensions call and, with
-               --enable, the unit is enabled but not started.
+  --no-start   no gnome-extensions call and the unit is not started; `systemctl --user
+               daemon-reload` still runs, and with --enable the unit is enabled.
   --enable     enable the unit at every login (`systemctl --user enable`) and start it now
                (`systemctl --user start`, skipped by --no-start).
 

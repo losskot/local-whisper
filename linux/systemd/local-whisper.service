@@ -12,6 +12,12 @@ Documentation=file://@LINUX_DIR@/README.md
 After=graphical-session.target
 PartOf=graphical-session.target
 
+# What reaches the journal: log.py mirrors only the start, stop and error lines of the daemon to
+# stderr, each with a syslog priority prefix (notice or err); lines that carry dictated text stay in
+# ~/.local/state/local-whisper/whisper-dictate.log. LogLevelMax=notice makes journald drop anything
+# written at info level or below, which is also how an unprefixed line arrives (systemd's own
+# info-level entries about the unit, such as "Started", go with them).
+
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 -m localwhisper
@@ -23,6 +29,7 @@ SuccessExitStatus=75
 RestartPreventExitStatus=75
 TimeoutStopSec=10
 NoNewPrivileges=yes
+LogLevelMax=notice
 
 [Install]
 WantedBy=graphical-session.target

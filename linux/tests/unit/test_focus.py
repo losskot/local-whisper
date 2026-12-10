@@ -1,8 +1,7 @@
 """Focus signature (T10, SPEC 8.3): the three `focus_check` modes, the UI-client and AT-SPI
-providers against fakes (the live AT-SPI bus is read only by the acceptance command of PLAN T10),
-and the way the controller uses the result."""
-
-import sys
+providers against fakes (the live AT-SPI bus is read only by the acceptance command of PLAN T10;
+the helper process behind AtspiFocus is tested in test_focus_helper.py), and the way the
+controller uses the result."""
 
 import pytest
 
@@ -177,13 +176,6 @@ def test_atspi_no_active_window_or_a_failing_bus_is_none_and_a_vanished_app_is_s
     provider = AtspiFocus(FakeAtspi([], fail=True))
     assert provider.get() is None and provider.get() is None
     assert log_text().count("focus: AT-SPI lookup failed (RuntimeError: no accessibility bus)") == 1
-
-
-def test_atspi_without_the_gi_module_is_none_and_logged_once(monkeypatch):
-    monkeypatch.setitem(sys.modules, "gi", None)
-    provider = AtspiFocus()
-    assert provider.get() is None and provider.get() is None
-    assert log_text().count("focus: AT-SPI unavailable") == 1
 
 
 # ---------------------------------------------------------------- the chain

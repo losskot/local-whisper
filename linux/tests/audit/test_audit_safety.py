@@ -16,14 +16,18 @@ from pathlib import Path
 import pytest
 
 from localwhisper import config, paths
+from localwhisper import daemon as daemon_module
 from localwhisper.actions import ActionHooks, Ctx
 from localwhisper.controller import IDLE, Timings, default_recorder_factory
 from localwhisper.daemon import Daemon, Options
+from localwhisper.focus import AtspiFocus, AtspiHelper, FocusChain, FocusProvider, UiFocus
 from localwhisper.netutil import ProviderError
 from localwhisper.notify import notify_command
 from localwhisper.providers import AzureProvider, OpenAIProvider
 from localwhisper.runner import RunResult
+from tests.conftest import dead_bus_env
 from tests.unit.mockhttp import MockServer, Reply
+from tests.unit.test_focus_helper import needs_atspi
 from tests.unit.uiwire import FakeShell, Wire, log_text, until
 
 LINUX = Path(__file__).resolve().parents[2]
@@ -41,6 +45,24 @@ SECRET = "S3cr3tKey0123456789"
 @pytest.fixture(autouse=True)
 def isolated_tools(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+
+
+class NoAccessibilityBus(FocusProvider):
+    """Stands in for AtspiFocus, which reads the windows of whoever runs the suite: it knows nothing."""
+
+    name = "atspi"
+
+    def get(self):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def fake_second_focus_source(monkeypatch):
+    """The normal-mode daemon builds `default_focus(fetch)`: the UI client first (a FakeShell here, through the
+    daemon's own FocusCache), AT-SPI second. Only the second is replaced, so no test of this file reads the live
+    accessibility bus, and a test that connects no focus client sees "no focus source" at once."""
+    monkeypatch.setattr(daemon_module, "default_focus",
+                        lambda fetch=None: FocusChain(UiFocus(fetch) if fetch is not None else None, NoAccessibilityBus()))
 
 
 # ------------------------------------------------------------------ API keys never leak
@@ -138,14 +160,14 @@ def says(text):
     return Reply(200, json_body={"text": text, "language": "english"})
 
 
-def normal_daemon(server, spawned, runner, health=None):
+def normal_daemon(server, spawned, runner, health=None, **extra):
     (paths.lw_home() / "model").write_text("API")
     (paths.lw_home() / "api.json").write_text(json.dumps({
         "providers": [{"kind": "whispercpp", "url": server.url(), "health_url": (health or server).url("/health")}],
         "local": {"server_url": server.url()}}))
     return Daemon(Options(test_hooks=False, hotkey=False), timings=FAST, spawn=spawned, runner=runner,
                   recorder_factory=default_recorder_factory(source=f"file:{HELLO}", speed=100),
-                  focus_active_secs=0.01, focus_idle_secs=0.01)
+                  focus_active_secs=0.01, focus_idle_secs=0.01, **extra)
 
 
 async def dictate(d):
@@ -233,6 +255,32 @@ def test_without_any_focus_source_the_check_is_skipped_and_the_text_is_pasted(ru
                 shell = await FakeShell.connect(caps=("overlay", "menu", "clipboard", "keys", "type"))   # no `focus`
                 await dictate(d)
                 assert [p["codes"] for p in shell.calls("keys.send")][:1] == [[29, 47]]
+                assert "insert: focus moved" not in log_text()          # no signature at all: nothing to compare
+                await shell.close()
+            finally:
+                await d.stop()
+    run(body(), timeout=60)
+
+
+@needs_atspi
+def test_a_dead_accessibility_bus_neither_stops_the_daemon_nor_the_dictation(run, tmp_path):
+    """M4-1: the AT-SPI lookup of a daemon without a focus client (the whole first day) used to abort the process
+    when the accessibility bus was unreachable. The real AtspiFocus runs here against a bus that does not exist
+    (never the live one): the dictations are pasted with the check skipped, and the outage is logged once."""
+    async def body():
+        with MockServer(says("hello world")) as server:
+            focus = FocusChain(AtspiFocus(helper=AtspiHelper(env=dead_bus_env(tmp_path))))
+            d = normal_daemon(server, Spawned(), Runner(), focus=focus)
+            await d.start()
+            try:
+                shell = await FakeShell.connect(caps=("overlay", "menu", "clipboard", "keys", "type"))   # no `focus`
+                await dictate(d)
+                await dictate(d)
+                assert [p["codes"] for p in shell.calls("keys.send")] == [[29, 47], [29, 47]]
+                lines = [x for x in log_text().splitlines() if "focus: AT-SPI unavailable" in x]
+                assert len(lines) == 1 and "was killed by SIGABRT" in lines[0], log_text()
+                assert "insert: focus moved" not in log_text()
+                assert d.controller.phase == IDLE
                 await shell.close()
             finally:
                 await d.stop()

@@ -223,6 +223,28 @@ def test_the_strip_shows_the_colours_of_the_overlay_events(session):
     assert close_to(strip.getpixel((60, 3)), stacked(TRACK, (1.0, 0.35, 0.15, 0.50), (0.48, 0.63, 0.74, 0.95)))
 
 
+def test_a_long_text_is_cut_at_the_end_inside_its_box_and_a_short_one_keeps_its_language_tag(session):
+    """M4-7: the start of a long text stays visible and its end (with the ` [XX]` tag) is cut with an ellipsis, as
+    on the Mac, whose 28 px strip shows only the first wrapped line; a text that fits is shown whole, tag included."""
+    d = session.daemon
+
+    def dark_columns(im):
+        return [x for x in range(0, 362) if any(sum(im.getpixel((x, y))[:3]) < 300 for y in range(6, 22))]
+
+    d.push(overlay_event(text="Hello world, this is a test of the local transcription of a long sentence. [EN]"))
+    strip = session.wait_strip(lambda im: len(dark_columns(im)) > 100, "the long text")
+    columns = dark_columns(strip)
+    assert min(columns) <= 36 + 6 and 260 - 14 <= max(columns) < 260, (min(columns), max(columns))
+    assert not [x for x in columns if x >= 262]
+
+    d.push(overlay_event(text="Hello world. [EN]"))
+    strip = session.wait_strip(lambda im: max(dark_columns(im) or [0]) < 150, "the short text")
+    d.push(overlay_event(text="Hello world."))
+    bare = session.wait_strip(lambda im: max(dark_columns(im) or [999]) < max(dark_columns(strip)) - 15,
+                              "the short text without its tag")
+    assert max(dark_columns(strip)) - max(dark_columns(bare)) >= 20, "the ` [EN]` tag is not drawn"
+
+
 def test_hiding_and_showing_the_overlay(session):
     d = session.daemon
     d.push(overlay_event(text="Listening..."))

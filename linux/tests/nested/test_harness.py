@@ -104,6 +104,27 @@ def test_processes_of_a_scratch_dir_nobody_uses_is_empty():
     assert all(isinstance(pid, int) for pid, _ in H.live_shells())
 
 
+def test_session_shells_are_the_desktop_ones_and_never_a_nested_headless_session():
+    """Another test run may have its own nested shell while this one runs; the check that the desktop's
+    shell is untouched must not see it."""
+    session = H.session_shells()
+    assert session <= H.live_shells()
+    for pid, _start in session:
+        assert b"--headless" not in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+
+
+def test_the_shutdown_noise_filter_drops_only_the_criticals_of_the_background_apps_instant():
+    from tests.nested.extprobe import without_shell_shutdown_noise as keep
+    stamp = "(gnome-shell:1): Gjs-CRITICAL **: 12:40:44.%03d: Object %s (0x1), has been already disposed"
+    toggle = stamp % (622, "Gjs_status_backgroundApps_BackgroundAppsToggle")
+    fallout = [stamp % (622, "St.BoxLayout"), stamp % (622, "Gjs_ui_popupMenu_PopupMenuItem")]
+    later = stamp % (623, "Gjs_ui_popupMenu_PopupMenuItem")
+    other = "(gnome-shell:1): Gjs-CRITICAL **: 12:41:00.100: Object St.Widget (0x3), has been already disposed"
+    assert keep([toggle, *fallout]) == []
+    assert keep([later, toggle, other, "JS ERROR: boom", *fallout]) == [later, other, "JS ERROR: boom"]
+    assert keep([later, other]) == [later, other], "without the toggle's critical nothing is dropped"
+
+
 def test_png_pixel_sampler(tmp_path):
     img = Image.new("RGB", (40, 30), (0, 0, 0))
     for x in range(10, 20):

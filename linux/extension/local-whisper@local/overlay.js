@@ -87,6 +87,10 @@ export class OverlayView {
 
         this._text = this._label(36, HEIGHT * 0.14, 224, HEIGHT * 0.72, 'Listening...',
             `font-size: 13px; color: ${rgba(TEXT)};`, Clutter.ActorAlign.START);
+        // The Mac canvas word-wraps this text inside the same 224 px box (hs.canvas textLineBreak defaults to
+        // wordWrap; init.lua sets none) and the 28 px strip clips everything after the first line: the start of
+        // a long text is visible and its end, with the ` [XX]` tag, is not. One line cut at the end with an
+        // ellipsis shows the same part (SPEC 10.2); ui_gtk3/paint.py does the same.
         this._text.label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
 
         this._dot = new St.Widget({name: 'local-whisper-dot', x: 341, y: 10, width: 8, height: 8, visible: false,
@@ -295,6 +299,8 @@ export class OverlayView {
             elements: {bg: rect(this.actor), close: rect(this._close.slot), lock: rect(this._lock),
                 text: rect(this._text.slot), timer: rect(this._timer.slot), dot: rect(this._dot)},
             text: this._text.label.text,
+            // true when the text did not fit the box and ends in an ellipsis (SPEC 10.2: the start stays visible)
+            textEllipsized: this._text.label.clutter_text.get_layout().is_ellipsized(),
             timer: this._timer.label.text,
             timerVisible: this._timer.slot.visible,
             dotVisible: this._dot.visible,

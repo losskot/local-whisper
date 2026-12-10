@@ -40,7 +40,7 @@ cd ~/Documents/code/local-whisper/linux
 |---|---|
 | none | files and `daemon-reload`; if the running Shell already lists the extension, `gnome-extensions enable` is run. The unit is neither enabled nor started. |
 | `--enable` | also `systemctl --user enable` (start at every login) and `systemctl --user start`. |
-| `--no-start` | nothing in the running session: no `gnome-extensions` call; with `--enable` the unit is enabled but not started. |
+| `--no-start` | no `gnome-extensions` call and the unit is not started; `systemctl --user daemon-reload` still runs, and with `--enable` the unit is enabled. |
 
 It never stops or changes VocaLinux, never restarts GNOME Shell, never writes dconf or gsettings, never uses sudo.
 
@@ -55,7 +55,8 @@ The trigger is a setting, read at daemon start from `~/.local-whisper/trigger`. 
 ```
 echo leftalt > ~/.local-whisper/trigger        # or rightalt, rightctrl, rightmeta, leftctrl, ...
 systemctl --user restart local-whisper
-lwctl get trigger                               # prints the value in effect
+lwctl status                                    # "trigger": the key the running daemon reacts to
+lwctl get trigger                               # what the file says now, whether or not the daemon was restarted
 ```
 
 Names: `leftctrl rightctrl leftalt rightalt leftmeta rightmeta leftshift rightshift`, and any evdev key name in lower case without the `KEY_` prefix (`f9`, `capslock`). Join keys with `+` for a combo that needs every key held: `leftctrl+leftalt`. A wrong name logs `trigger: invalid trigger` and the default is used.
@@ -91,7 +92,7 @@ Everything lives in `~/.local-whisper/` and is read when needed, so an edit appl
 | `wake`, `wake-model` | `on`/`off`, `hey_mycroft`, `hey_jarvis`, `hey_rhasspy` | off | the voice trigger is not built on Linux; the menu shows it as not installed |
 | `voice-archive/` | one directory per recording | created at start | chunks of every recording; nothing deletes them |
 
-Log: `~/.local/state/local-whisper/whisper-dictate.log`, lines `[HH:MM:SS] message`, also in the journal (`journalctl --user -u local-whisper`). The settings and log directories can be redirected with `LW_HOME`, `LW_STATE_DIR` and `LW_RUNTIME_DIR`, which the tests do.
+Log: `~/.local/state/local-whisper/whisper-dictate.log`, lines `[HH:MM:SS] message`, mode 0600 in a 0700 directory. At 5 MB it moves to `whisper-dictate.log.1` (one older file is kept). The journal (`journalctl --user -u local-whisper`) gets only the daemon's start, stop and error lines and tracebacks; what was dictated and window titles stay in the file. The settings and log directories can be redirected with `LW_HOME`, `LW_STATE_DIR` and `LW_RUNTIME_DIR`, which the tests do.
 
 ## Providers
 
@@ -151,7 +152,7 @@ lwctl last-insert         the text inserted last
 lwctl feed FILE.wav [--lang ru] [--provider whispercpp:URL] [--speed N]
 ```
 
-Without a daemon the commands print `daemon not running` and exit 2. `feed` dictates a WAV file through the real pipeline into an in-memory sink, without microphone, keyboard or desktop; offline it refuses to run unless `LW_HOME`, `LW_STATE_DIR` and `LW_RUNTIME_DIR` point to temporary directories.
+Without a daemon `ping`, `status`, `get`, `set`, `cycle` and `emergency-stop` print `daemon not running` and exit 2. `last-insert` then reads the saved copy: it prints the text and exits 0, or prints `last-insert: nothing was inserted` and exits 1. `feed` dictates a WAV file through the real pipeline into an in-memory sink, without microphone, keyboard or desktop; offline it refuses to run unless `LW_HOME`, `LW_STATE_DIR` and `LW_RUNTIME_DIR` are all set and not empty. It does not check that they point to temporary directories, so set them to ones you can throw away.
 
 ## Known limits
 
@@ -189,7 +190,7 @@ Find the line in the log (`tail -f ~/.local/state/local-whisper/whisper-dictate.
 | `insert: focus moved since the key was released -- clipboard only` | The focused window changed before insertion; the text is on the clipboard. Set `focus_check` to `window` or `off` if a terminal retitles itself. |
 | `insert: no backend could send the paste keys` | Neither the extension nor `ydotool` could send Ctrl+V; the text is on the clipboard. `systemctl --user status ydotool`; `ydotool` needs `/dev/uinput`. |
 | `insert: ... failed (...) - skipped for ...` | A backend failed and is skipped for 30 s; the next one is used. |
-| `focus: AT-SPI unavailable` | Without the extension, focus information is missing and the focus check is skipped. |
+| `focus: AT-SPI unavailable (...)` | Without the extension the accessibility bus is the only source of focus information, and it did not answer (the text in brackets says how the lookup helper process ended, for example `was killed by SIGABRT`). The focus check is skipped and the text is pasted. The line appears once per outage; the lookup is tried again after 2 s, then 4 s, up to every 60 s, and `focus: AT-SPI available again` marks the end. |
 | `ui: no Shell extension after ... started the GTK fallback UI` | Expected until the extension is enabled after a login. `lwctl status` lists the connected clients. |
 | `daemon: another daemon is already running - exiting` | A second instance; `systemctl --user status local-whisper`. |
 | `actions: could not load config` | `actions.py` has an error; hooks are off until it is fixed. |
@@ -198,13 +199,13 @@ If the unit fails to start: `journalctl --user -u local-whisper -n 50`.
 
 ## Moving from VocaLinux
 
-The owner's VocaLinux config (`~/.config/vocalinux/config.json`) points to the same server and uses push-to-talk on left Alt:
+The owner's VocaLinux config (`~/.config/vocalinux/config.json`) points to the same server. Its `shortcuts` section has `mode` set to `push_to_talk` and `toggle_recognition` set to `left_alt+left_alt`; it has no key that names the push-to-talk key, so left Alt is an inference:
 
 | VocaLinux | local-whisper |
 |---|---|
 | `remote_api_url` `http://127.0.0.1:8002`, endpoint `/inference` | the default `api.json` |
 | `language` `auto` | `echo auto > ~/.local-whisper/lang` |
-| push-to-talk `left_alt` | `echo leftalt > ~/.local-whisper/trigger`, then restart the unit |
+| `shortcuts.mode` `push_to_talk`, `shortcuts.toggle_recognition` `left_alt+left_alt` | `echo leftalt > ~/.local-whisper/trigger`, then restart the unit (left Alt is the inference above; check it in VocaLinux's settings) |
 | `append_trailing_space` | not done; the text is inserted as transcribed |
 
 Both programs read the keyboard, so for the first tests stop one of them. The exact commands to switch to local-whisper and back are in `docs/MORNING_CHECKLIST.md`; the installer does not touch VocaLinux.

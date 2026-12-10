@@ -351,6 +351,35 @@ def test_a_long_text_is_cut_inside_its_box_and_never_reaches_the_timer():
     assert all(close_to(p, over_white((0.93, 0.93, 0.95, 0.50))) for p in gap)   # nothing between the box and the timer
 
 
+LONG_TEXT = "Hello world, this is a test of the local transcription of a long sentence. [EN]"
+
+
+def dark_columns(pixel, first=0, last=420):
+    """The columns of the strip that hold a dark (text) pixel."""
+    return [x for x in range(first, last) if any(sum(pixel(x, y)[:3]) < 300 for y in range(6, 22))]
+
+
+def test_a_long_text_is_cut_at_the_end_with_an_ellipsis_and_its_start_stays_visible():
+    """M4-7. The Mac word-wraps the text in the same 224 px box and the 28 px strip shows only the first line, so
+    the start of a long text is visible and its end and ` [XX]` tag are not; one line with an end ellipsis shows
+    the same part (SPEC 10.2). The Shell extension does the same (tests/nested/test_overlay_text.py)."""
+    long_view = render(model.overlay_view(snap(text=LONG_TEXT)))
+    columns = dark_columns(long_view, 0, 362)
+    assert min(columns) <= 36 + 6, "the text does not start at the left edge of its box"
+    assert 260 - 14 <= max(columns) < 260, "the line does not fill its box up to the ellipsis, or it leaves the box"
+    assert not dark_columns(long_view, 262, 362)                           # nothing between the box and the close button
+    prefix = render(model.overlay_view(snap(text="Hello world, this is a")))
+    for x in range(36, 100):                                               # the first words are the same pixels
+        assert all(close_to(long_view(x, y), prefix(x, y)[:3], tolerance=4) for y in range(6, 22)), x
+
+
+def test_a_text_that_fits_is_drawn_whole_with_its_language_tag():
+    with_tag = dark_columns(render(model.overlay_view(snap(text="Hello world, this is a test. [EN]"))), 0, 362)
+    without = dark_columns(render(model.overlay_view(snap(text="Hello world, this is a test."))), 0, 362)
+    assert max(with_tag) < 260
+    assert max(with_tag) - max(without) >= 20, "the ` [EN]` tag is not drawn after the sentence"
+
+
 def test_the_pin_is_drawn_only_while_visible_and_differs_between_on_and_off():
     shown = render(model.overlay_view(snap()))
     locked = render(model.overlay_view(snap(locked=True)))

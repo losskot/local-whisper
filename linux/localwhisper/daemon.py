@@ -772,6 +772,14 @@ class Daemon:
                 if ctl.phase != IDLE:
                     ctl.emergency_stop()                    # do not leave a recording behind
                 raise UiRequestFailed(str(exc)) from None
+            except asyncio.CancelledError:
+                # The client closed its connection (UiClient.close cancels its handler tasks): nobody
+                # waits for the result, and the dictation was started on its behalf. Stop it the way
+                # the menu's emergency stop does instead of leaving the controller RECORDING.
+                if ctl.phase != IDLE or ctl.inserting:
+                    log("daemon: feed: the client disconnected mid-dictation - emergency stop")
+                    ctl.emergency_stop()
+                raise
             return feed_result(ctl, job, overlay=shown, sounds=sounds, notifications=notes)
         finally:
             ctl.recorder_factory, ctl.timings, ctl.pipeline.backend_factory = saved

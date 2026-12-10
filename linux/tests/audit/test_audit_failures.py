@@ -359,8 +359,6 @@ def test_a_client_that_disconnects_mid_request_or_mid_line_never_hurts_the_daemo
     run(body(), timeout=30)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="AUDIT BUG-3 (daemon.py:607-657): a `feed` client that disconnects mid-dictation leaves the controller RECORDING")
 def test_a_feed_client_that_disconnects_mid_dictation_leaves_no_recording_behind(run):
     """`feed` is a test hook, but a client that drops during it must not leave the controller RECORDING
     forever (the dictation was started on its behalf)."""
@@ -374,6 +372,9 @@ def test_a_feed_client_that_disconnects_mid_dictation_leaves_no_recording_behind
             await asyncio.sleep(1.0)
             ctl = d.controller
             assert not ctl.is_recording and not ctl.is_warming_up, (ctl.state(), log_text())
+            assert ctl.phase == IDLE and not d._feeding         # back to idle, and the next feed is accepted
+            assert "daemon: feed: the client disconnected mid-dictation - emergency stop" in log_text()
+            assert "emergency stop" in log_text()
     run(body(), timeout=90)
 
 

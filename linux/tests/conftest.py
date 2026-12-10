@@ -3,7 +3,9 @@
 Provides, for every test (autouse):
   lw_dirs          LW_HOME, LW_STATE_DIR, LW_RUNTIME_DIR and HOME point into temporary
                    directories, so no test can touch the owner's settings, archive or log
-  forbidden_calls  the safety guard of ARCHITECTURE 9.5 / PLAN section 0
+  forbidden_calls  the safety guard of ARCHITECTURE 9.5 / PLAN section 0; it also refuses an
+                   AT-SPI helper (`focus.AtspiHelper`) that could reach the live accessibility
+                   bus (`dead_bus_env` builds the one environment that may run the real helper)
 
 and on request:
   run              `run(coro, timeout=30)`: asyncio.run with a hang guard (pytest-asyncio
@@ -72,21 +74,29 @@ def _lua_available():
         return False
 
 
+def _mac_history_available():
+    """The upstream Lua is read with `git show <commit>:hammerspoon/init.lua`, so it needs the history."""
+    from tests.oracle import lua_oracle
+    return lua_oracle.commit_available()
+
+
 def pytest_collection_modifyitems(config, items):
     cache = {}
+    checks = {"server": _server_up, "lua": _lua_available, "history": _mac_history_available}
 
     def available(kind):
         if kind not in cache:
-            cache[kind] = _server_up() if kind == "server" else _lua_available()
+            cache[kind] = checks[kind]()
         return cache[kind]
 
     for item in items:
         for marker in OPT_IN_MARKERS:
             if item.get_closest_marker(marker) and not _marker_selected(config, marker):
                 item.add_marker(pytest.mark.skip(reason=f"opt-in: run with -m {marker}"))
-        for kind, why in (("server", "no whisper server on 127.0.0.1:8003"),
-                          ("oracle", "liblua5.3.so.0 not available")):
-            if item.get_closest_marker(kind) and not _marker_selected(config, kind) and not available(kind):
+        for marker, kind, why in (("server", "server", "no whisper server on 127.0.0.1:8003"),
+                                  ("oracle", "lua", "reference Lua not available: liblua5.3.so.0 is not installed"),
+                                  ("oracle", "history", "reference Lua not available: needs git history with 6321b2c")):
+            if item.get_closest_marker(marker) and not _marker_selected(config, marker) and not available(kind):
                 item.add_marker(pytest.mark.skip(reason=why))
 
 
@@ -123,6 +133,15 @@ def lw_dirs(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------------ forbidden calls
+
+def dead_bus_env(directory):
+    """The environment of an AT-SPI helper that cannot reach any accessibility bus: the session bus
+    and the accessibility bus both point at sockets that do not exist inside `directory`, and no
+    display or runtime directory is given (libatspi would otherwise look the bus up there)."""
+    return {"PATH": "/usr/bin:/bin",
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={directory}/no-session-bus",
+            "AT_SPI_BUS_ADDRESS": f"unix:path={directory}/no-a11y-bus"}
+
 
 class ForbiddenCall(AssertionError):
     """A test tried to do something PLAN section 0 reserves for the owner."""
@@ -484,6 +503,24 @@ def forbidden_calls(monkeypatch):
         return real_os_open(path, *a, **kw)
 
     monkeypatch.setattr(os, "open", os_open)
+
+    from localwhisper import focus as focus_module
+    real_helper_init = focus_module.AtspiHelper.__init__
+
+    def helper_init(self, command=None, env=None, *a, **kw):
+        # The real helper (command=None) asks libatspi for the owner's windows. It may run in a test only
+        # with an explicit environment that cannot reach the live accessibility bus: no display, no
+        # XDG_RUNTIME_DIR, and the session and accessibility bus addresses inside the temp directory.
+        if command is None:
+            e = env or {}
+            if (not env or any(k in e for k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"))
+                    or not is_private_bus(e.get("DBUS_SESSION_BUS_ADDRESS"))
+                    or ("AT_SPI_BUS_ADDRESS" in e and not is_private_bus(e["AT_SPI_BUS_ADDRESS"]))):
+                guard._refuse("AT-SPI helper without a dead-bus env: tests must not read the live accessibility "
+                              "bus (use a fake focus provider, a fake helper command or tests.conftest.dead_bus_env)")
+        return real_helper_init(self, command, env, *a, **kw)
+
+    monkeypatch.setattr(focus_module.AtspiHelper, "__init__", helper_init)
 
     try:
         import evdev

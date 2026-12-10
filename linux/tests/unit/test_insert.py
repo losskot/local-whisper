@@ -16,8 +16,8 @@ import pytest
 from localwhisper import config, insert, notify, paths, sounds
 from localwhisper.controller import Controller, MemoryInserter, Timings
 from localwhisper.insert import (InsertError, Inserter, chord_for, is_terminal, key_events,
-                                 paste_rule_for, resolve_keystroke, wl_copy_argv, xclip_argv, ydotool_key_argv,
-                                 ydotool_type_argv)
+                                 paste_rule_for, resolve_keystroke, typeable_count, wl_copy_argv, xclip_argv,
+                                 ydotool_key_argv, ydotool_type_argv)
 from localwhisper.runner import RunResult
 from localwhisper.textproc import NO_CAPITALIZE_APPS, is_no_capitalize_app
 
@@ -438,23 +438,96 @@ def test_copy_mode_only_sets_the_clipboard_and_sends_no_keys_and_no_notification
 
 # ---------------------------------------------------------------- type mode
 
-def test_type_mode_with_the_extension_types_through_it_and_keeps_the_clipboard_alone(run):
+def test_type_mode_with_the_extension_types_ascii_through_it_and_keeps_the_clipboard_alone(run):
     async def body():
         rig = Rig(client={})
-        assert await rig.ins.insert("Hello, Привіт", "type") == "shell"
-        assert rig.client.requests == [("text.type", {"text": "Hello, Привіт"})] and rig.runner.calls == []
+        assert await rig.ins.insert("Hello, World! 100% (done)", "type") == "shell"
+        assert rig.client.requests == [("text.type", {"text": "Hello, World! 100% (done)"})] and rig.runner.calls == []
+        assert "insert: type via shell (25 chars)" in log_text()
     run(body())
 
 
-def test_type_mode_that_dropped_characters_also_puts_the_whole_text_on_the_clipboard(run):
+def test_type_mode_sends_text_with_a_non_ascii_character_through_the_paste_path_and_says_so(run):
+    """Mutter drops a key symbol the active layout lacks and `ydotool type` sends US-layout codes, so
+    typing is only trusted for ASCII (Cyrillic under `us` arrived as 0 of 6 letters while the reply said
+    `typed: 6`)."""
     async def body():
-        rig = Rig(client={"typed": 3})
-        assert await rig.ins.insert("Привіт", "type") == "shell"
-        assert rig.ui_methods() == ["text.type", "clipboard.set"]
-        assert "typed 3 of 6 characters - text also put on the clipboard" in log_text()
-        rig0 = Rig(client={"typed": 0})                                          # nothing typed: the next backend tries
-        assert await rig0.ins.insert("hello", "type") == "ydotool"
-        assert rig0.runner.argvs() == [ydotool_type_argv("hello")]
+        for text in ("Привіт", "Hello, Привіт", "naïve café", "it\u2019s done", "one \u2014 two"):
+            rig = Rig(client={})
+            assert await rig.ins.insert(text, "type", "google-chrome") == "shell"
+            assert rig.client.requests == [("clipboard.set", {"text": text, "primary": True}),
+                                           ("keys.send", {"codes": [29, 47], "delay_ms": 10})], text
+            assert rig.runner.calls == []
+        assert log_text().count("are not ASCII and typing sends the key symbols of the active layout - using paste instead") == 5
+        assert "insert: type mode - 6 of 6 characters are not ASCII" in log_text()
+        assert "insert: type mode - 6 of 13 characters are not ASCII" in log_text()
+        assert "insert: paste via shell (6 chars, keys 29+47)" in log_text()
+        rig = Rig(client={})                                                     # the chord is the one of the focused app
+        await rig.ins.insert("Привіт", "type", "kitty")
+        assert rig.client.requests[-1] == ("keys.send", {"codes": [29, 42, 47], "delay_ms": 10})
+        write_setting("paste_rules", "royal-tsx shift+insert 800\n")
+        rig = Rig(client={})
+        await rig.ins.insert("Привіт", "type", "royal-tsx")
+        assert rig.client.requests[-1] == ("keys.send", {"codes": [42, 110], "delay_ms": 10})
+        assert rig.sleeps[-1] == pytest.approx(0.85)
+    run(body())
+
+
+def test_type_mode_with_a_non_ascii_text_behaves_like_paste_when_the_paste_cannot_be_sent(run):
+    async def body():
+        rig = Rig(ydotool=RunResult(1, b"", b"no socket"))
+        with pytest.raises(InsertError):
+            await rig.ins.insert("Привіт", "type")
+        assert not any(a[:2] == ["ydotool", "type"] for a in rig.runner.argvs())
+        assert WL_COPY in rig.runner.argvs() and rig.notes == ["Copied - paste manually"]
+        rig2 = Rig(client={"fail": ["clipboard.set"]})                           # the extension fails: the next backend pastes
+        assert await rig2.ins.insert("Привіт", "type", "gedit") == "ydotool"
+        assert rig2.runner.argvs() == [WL_COPY, WL_COPY_PRIMARY, CTRL_V]
+    run(body())
+
+
+def test_typeable_count_is_the_number_of_characters_the_extension_sends():
+    assert typeable_count("abc") == 3 and typeable_count("") == 0
+    assert typeable_count("\tX\r\n\x01Y") == 4                                      # the nested test: Tab, X, Return, Y
+    assert typeable_count("a\x7fb") == 2 and typeable_count("Привіт") == 6
+
+
+def test_type_mode_that_delivered_fewer_characters_than_it_should_pastes_instead_and_logs_it(run):
+    async def body():
+        rig = Rig(client={"typed": 3})                                           # 3 of 6 characters delivered
+        assert await rig.ins.insert("hello!", "type", "google-chrome") == "shell"
+        assert rig.ui_methods() == ["text.type", "clipboard.set", "keys.send"]
+        assert rig.client.requests[1] == ("clipboard.set", {"text": "hello!", "primary": True})
+        assert "insert: type via shell delivered 3 of 6 characters - using paste instead" in log_text()
+        rig0 = Rig(client={"typed": 0})                                          # nothing delivered
+        assert await rig0.ins.insert("hello", "type", "kitty") == "shell"
+        assert rig0.ui_methods() == ["text.type", "clipboard.set", "keys.send"]
+        assert rig0.client.requests[2][1]["codes"] == [29, 42, 47]
+        assert rig0.runner.calls == [] and "delivered 0 of 5 characters" in log_text()
+        assert rig0.ins._health["shell"].usable()                                # a short count is not a broken backend
+        rig0.client.typed = None                                                 # the next text is typed in full
+        assert await rig0.ins.insert("again", "type") == "shell"
+        assert rig0.ui_methods()[-1] == "text.type"
+    run(body())
+
+
+def test_type_mode_does_not_paste_when_the_count_matches_what_the_extension_is_meant_to_send(run):
+    async def body():
+        rig = Rig(client={"typed": 3})                                           # `a`, Tab, `b`: the control character is not typed
+        assert await rig.ins.insert("a\tb\x01", "type") == "shell"
+        assert rig.ui_methods() == ["text.type"] and rig.runner.calls == []
+        rig2 = Rig(client={"typed": 99})                                         # more than expected is not a shortfall
+        assert await rig2.ins.insert("abc", "type") == "shell"
+        assert rig2.ui_methods() == ["text.type"]
+    run(body())
+
+
+def test_type_mode_whose_text_type_request_fails_types_ascii_through_ydotool(run):
+    async def body():
+        rig = Rig(client={"fail": ["text.type"]})
+        assert await rig.ins.insert("hello", "type") == "ydotool"
+        assert rig.runner.argvs() == [ydotool_type_argv("hello")]
+        assert "insert: shell failed (ConnectionError: client gone)" in log_text()
     run(body())
 
 

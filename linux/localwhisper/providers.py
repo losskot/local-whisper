@@ -101,7 +101,7 @@ def _decoded_answer(body, label, message, redact=()) -> dict:
         for secret in redact:
             if secret:
                 shown = shown.replace(secret, "***")
-        log(f"{label}: unexpected response: {shown[:_RESPONSE_LOG_CHARS]}")
+        log(f"{label}: unexpected response: {shown[:_RESPONSE_LOG_CHARS]}", private=True)
         raise ProviderError("response", message)
     return decoded
 

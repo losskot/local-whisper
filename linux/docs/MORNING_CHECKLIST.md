@@ -64,7 +64,7 @@ Wait 10 seconds after the start: with no Shell extension connected, the daemon t
 
 Open a GTK application with a text field (`gnome-text-editor`), click into the document, hold right Control, say "Hello world, this is a test", release.
 
-Expect: a short tick and a Pop sound while recording starts; with the fallback UI running (10 seconds after the daemon start) the overlay strip at the top centre with a red dot and a timer; a Tink when you release; within about 2 seconds `Hello world, this is a test.` at the cursor; a Glass sound.
+Expect: a short tick and a Pop sound while recording starts; with the fallback UI running (10 seconds after the daemon start) the overlay strip at the top centre with a red dot and a timer; a Tink when you release; after about 3 to 4 seconds `Hello world, this is a test.` at the cursor (`lwctl feed` against the server on port 8003 took 2.8 to 4.1 s per dictation; port 8002 was not measured); a Glass sound.
 
 ```
 lwctl last-insert
@@ -145,7 +145,7 @@ Expect: `Enabled: Yes` and `State: ACTIVE`; in `lwctl status` a client `shell` w
 Then look at it:
 
 1. A waveform icon in the top bar; click it: Idle, Language: EN, Model: API (auto-fallback), Output: PASTE, Enter after insert: OFF, Mic: System Default, the voice trigger items shown as not installed, Reload Actions, Emergency Stop. Pick Language, RU and back to EN: `lwctl get lang` follows.
-2. Hold the trigger: the icon turns red; the strip shows a pulsing red dot, the timer `0:01`, `0:02`, ... and an orange bar that grows; after release the bar turns gray-blue, then gray, and the text appears with ` [EN]`.
+2. Hold the trigger: the icon turns red; the strip shows a pulsing red dot, the timer `0:01`, `0:02`, ... and an orange bar that grows; after release the bar turns gray-blue, then gray, and the text appears with ` [EN]` after it. The text box holds about 40 characters: a longer text is cut at the end with `…`, so the tag is not visible then (the Mac strip also shows only the first line of a long text).
 3. Full-screen window: press F11 in Chrome, hold the trigger. Expect the strip visible over the full-screen window while the panel is hidden.
 4. Hands-free lock without losing focus: click in the text editor, hold the trigger, click the pin at the left of the strip, release the key. Recording continues. Speak, then click the pin again. Expect the text inserted in the editor (the focus stayed there) and the log lines `overlay: dictation locked (hands-free)` and `unlocked`.
 5. Insertion through the extension: dictate into the GTK editor, then into GNOME Terminal. Expect `insert: paste via shell (... keys 29+47)` and in the terminal `keys 29+42+47`.
@@ -182,4 +182,4 @@ journalctl --user -u local-whisper -n 60 --no-pager
 lwctl status
 ```
 
-The README has a table from log lines to causes.
+The first command is the full log. The journal carries only the start, stop and error lines of the daemon, so a problem in one dictation shows in the log file and not in the second command. The README has a table from log lines to causes.

@@ -492,7 +492,16 @@ def test_paths_the_documents_name_exist():
     for relative in ("docs/SPEC.md", "docs/ARCHITECTURE.md", "docs/MORNING_CHECKLIST.md", "bin/lwctl",
                      f"extension/{EXT_UUID}", "ui_gtk3", "localwhisper/data/actions.example.py"):
         assert relative in text and (LINUX / relative).exists(), relative
-    assert (REPO / "hammerspoon/init.lua").is_file() and (REPO / "docs/VOICE_COMMANDS.md").is_file()
     assert json.loads((LINUX / "extension" / EXT_UUID / "metadata.json").read_text())["uuid"] == EXT_UUID
     checklist = CHECKLIST.read_text()
     assert EXT_UUID in checklist and "app-gnome-vocalinux-*.scope" in checklist
+
+
+@pytest.mark.parametrize("relative", ["hammerspoon/init.lua", "docs/VOICE_COMMANDS.md"])
+def test_repository_files_outside_linux_that_the_readme_names_exist(relative):
+    """`linux/` is meant to be usable on its own: without the repository root around it (a `git archive HEAD linux`)
+    these two files are missing, and the test says which instead of failing."""
+    if not (REPO / relative).is_file():
+        pytest.skip(f"{REPO / relative} is not in this checkout: only linux/ is present, the files of the "
+                    "repository root are not")
+    assert relative in README.read_text()

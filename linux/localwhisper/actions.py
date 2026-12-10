@@ -290,7 +290,7 @@ class Ctx:
         try:
             return bool(self._h.launcher(name))
         except Exception as exc:
-            self.log(f"launch_app failed: {_describe(exc)}")
+            self._problem(f"launch_app failed: {_describe(exc)}")
             return False
 
     def append_to_file(self, path, line=None):
@@ -337,18 +337,18 @@ class Ctx:
             mods = [mods]
         mods = list(mods or [])
         if not all(isinstance(m, str) for m in mods) or not isinstance(key, str) or key == "":
-            self.log("keystroke: needs a list of modifier names and a key name")
+            self._problem("keystroke: needs a list of modifier names and a key name")
             return False
         if self._cancelled:
             return False
         send = getattr(self._h.inserter, "keystroke", None)
         if send is None:
-            self.log("keystroke: the insertion backend cannot send keys")
+            self._problem("keystroke: the insertion backend cannot send keys")
             return False
         try:
             self._on_loop(send, mods, key)
         except Exception as exc:
-            self.log(f"keystroke failed: {_describe(exc)}")
+            self._problem(f"keystroke failed: {_describe(exc)}")
             return False
         return True
 
@@ -360,9 +360,15 @@ class Ctx:
         try:
             self._on_loop(send, str(message))
         except Exception as exc:
-            self.log(f"notify failed: {_describe(exc)}")
+            self._problem(f"notify failed: {_describe(exc)}")
 
     def log(self, message):
+        """`ctx:log` of a voice command: its text is the author's, often the transcript itself
+        (`ctx:log("matched: " .. ctx.text)`), so it stays in the file."""
+        log(f"action: {message}", private=True)
+
+    def _problem(self, message):
+        """A line of this module about a failed call; it names no dictated text."""
         log(f"action: {message}")
 
     # ---- the event loop

@@ -61,7 +61,7 @@ def mac_source():
     done = subprocess.run(["git", "-C", str(REPO), "show", COMMIT + ":hammerspoon/init.lua"],
                           capture_output=True, text=True)
     if done.returncode != 0:
-        pytest.skip("upstream commit %s is not available: %s" % (COMMIT, done.stderr.strip()))
+        pytest.skip("reference Lua not available: needs git history with %s" % COMMIT)
     return done.stdout
 
 

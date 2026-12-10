@@ -681,7 +681,7 @@ class Controller:
         pinned = target if target is not None else self.focus_target()
         if job is not None:
             job.target = pinned
-        log(f"insert: target at release: {pinned}")
+        log(f"insert: target at release: {pinned}", private=True)
 
         self._ui("recording_stopped")
         rec = self.recorder

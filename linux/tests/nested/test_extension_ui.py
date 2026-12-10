@@ -22,7 +22,7 @@ from localwhisper import config, menu
 from localwhisper.overlay_model import OverlayModel
 from localwhisper.uiserver import UiServer
 from tests.nested import shellharness as H
-from tests.nested.extprobe import EXTENSION, ExtensionProbe
+from tests.nested.extprobe import EXTENSION, ExtensionProbe, without_shell_shutdown_noise
 from tests.nested.fake_daemon import FakeDaemon, FakeError
 
 pytestmark = pytest.mark.nested
@@ -101,8 +101,8 @@ def log_problems(logs):
     error, or anything that mentions this extension other than its own notes (`-Message` lines). The
     environment's colord, logind and GDM noise mentions none of these."""
     text = (logs / "run.err").read_text(errors="replace")
-    return [line for line in text.splitlines()
-            if re.search(r"Gjs-CRITICAL|JS ERROR|local-whisper", line) and "-Message" not in line]
+    return without_shell_shutdown_noise([line for line in text.splitlines()
+                                         if re.search(r"Gjs-CRITICAL|JS ERROR|local-whisper", line) and "-Message" not in line])
 
 
 def blend(top, alpha, under):
@@ -242,6 +242,14 @@ def test_strip_stays_visible_over_a_fullscreen_window_while_the_panel_hides(ui):
 
 # ---------------------------------------------------------------- 4. clicks and focus
 
+def until(predicate, what, timeout=10.0):
+    """Poll a condition of the test process (a list the real server's handlers fill) until it holds."""
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+
 def clicks(fake, skip=0):
     return [(m["params"]["target"], m["params"]["phase"]) for m in fake.messages(method="overlay.click")][skip:]
 
@@ -254,6 +262,7 @@ def wait_click(fake, target, phase):
 def test_click_on_the_pin_and_close_reaches_the_daemon_and_keeps_the_focus(ui):
     win = ui.shell.start_testwin()
     ui.probe.wait_state(lambda s: s["focus"] and s["focus"]["title"] == "lw-testwin", what="test window focused")
+    ui.probe.prime()                                                                   # the pointer exists and rests on a neutral spot
     state = ui.show()
     elements = state["overlay"]["elements"]
     assert ui.probe.focused_title() == "lw-testwin"
@@ -277,11 +286,13 @@ def test_click_on_the_pin_and_close_reaches_the_daemon_and_keeps_the_focus(ui):
 
 
 def test_a_click_beside_the_strip_does_nothing(ui):
-    ui.show()
-    ui.probe.click(100, 300)
+    state = ui.show()
+    ui.probe.prime()
+    ui.probe.click(100, 300)                                                           # each call returns when the stage has seen its release
     ui.probe.click(1000, 90)
-    time.sleep(0.5)
-    assert clicks(ui.fake) == []
+    ui.probe.click_rect(state["overlay"]["elements"]["lock"])                          # the sentinel: messages arrive in order, so nothing
+    wait_click(ui.fake, "lock", "up")                                                  # before it means the two clicks beside the strip sent none
+    assert clicks(ui.fake) == [("lock", "down"), ("lock", "up")]
 
 
 # ---------------------------------------------------------------- 5. panel button and menu
@@ -333,16 +344,11 @@ def open_menu(ui):
     return ui.probe.wait_state(lambda s: s["button"]["open"] and s["button"]["items"][0]["visible"], what="menu open")
 
 
-def settled(ui, item_id, timeout=5.0):
-    """The rect of a menu item once it is on screen and no longer moving (submenus slide open)."""
-    end, previous = time.monotonic() + timeout, None
-    while time.monotonic() < end:
-        item = ExtensionProbe.items(ui.probe.state()).get(item_id)
-        if item and item["rect"] and item["rect"] == previous:
-            return item["rect"]
-        previous = item["rect"] if item else None
-        time.sleep(0.2)
-    raise AssertionError(f"menu item {item_id} never settled")
+def settled(ui, item_id, timeout=10.0):
+    """The rect of a menu item once it is on screen and has not moved for a moment (the menu and its
+    submenus slide open; a click at the rect of the first frame misses)."""
+    return ui.probe.settled_rect(lambda s: (ExtensionProbe.items(s).get(item_id) or {}).get("rect"), timeout,
+                                 what=f"menu item {item_id}")
 
 
 def test_menu_open_asks_the_daemon_and_renders_the_model(ui):
@@ -388,18 +394,15 @@ def test_menu_is_rebuilt_from_the_daemon_answer_each_time_it_opens(ui):
 
 
 def test_activating_menu_items_sends_menu_click_with_the_id(ui):
-    state = open_menu(ui)
-    items = ExtensionProbe.items(state)
+    open_menu(ui)
     mark = ui.fake.mark()
-    ui.probe.click_rect(items["wake:toggle"]["rect"])                                   # disabled: nothing is sent
-    ui.probe.click_rect(items["status"]["rect"])
-    time.sleep(0.5)
-    assert ui.fake.messages(method="menu.click") == []
+    ui.probe.click_rect(settled(ui, "wake:toggle"))                                     # disabled: nothing is sent
+    ui.probe.click_rect(settled(ui, "status"))
     assert ui.state()["button"]["open"]
 
-    ui.probe.click_rect(items["enter:toggle"]["rect"])                                  # a plain item: sent, menu closes
+    ui.probe.click_rect(settled(ui, "enter:toggle"))                                    # a plain item: sent, menu closes
     got = ui.fake.wait_for(lambda m: m.get("method") == "menu.click", since=mark)
-    assert got["params"] == {"id": "enter:toggle"} and got["t"] == "req"
+    assert got["params"] == {"id": "enter:toggle"} and got["t"] == "req"                # the first menu.click is this one: the two before sent none
     ui.probe.wait_state(lambda s: not s["button"]["open"], what="menu closed after the click")
 
     open_menu(ui)
@@ -583,19 +586,16 @@ def test_extension_works_against_the_real_ui_server_and_overlay_model(make_neste
                                  and None not in s["overlay"]["rect"], what="recording look")
         assert state["overlay"]["pulsing"] and state["overlay"]["bars"]["rec"]["width"] == 1       # at least one pixel (M:1530)
 
+        probe.prime()
         probe.click_rect(state["overlay"]["elements"]["lock"])
-        end = time.monotonic() + 10
-        while len(clicks_seen) < 2 and time.monotonic() < end:
-            time.sleep(0.05)
+        until(lambda: len(clicks_seen) >= 2, "the two overlay.click requests of the pin")
         assert [(c["target"], c["phase"]) for c in clicks_seen] == [("lock", "down"), ("lock", "up")]
         assert all(set(c) == {"target", "phase", "focus"} and c["focus"] is None for c in clicks_seen)   # no window in the nested session
 
         probe.click_rect(state["button"]["rect"])
-        state = probe.wait_state(lambda s: s["button"]["open"] and s["button"]["items"][0]["visible"], what="menu open")
-        probe.click_rect(ExtensionProbe.items(state)["emergency"]["rect"])
-        end = time.monotonic() + 10
-        while not menu_clicks and time.monotonic() < end:
-            time.sleep(0.05)
+        probe.wait_state(lambda s: s["button"]["open"] and s["button"]["items"][0]["visible"], what="menu open")
+        probe.click_rect(probe.settled_rect(lambda s: ExtensionProbe.items(s)["emergency"]["rect"], what="the emergency item"))
+        until(lambda: menu_clicks, "the menu.click request of the emergency item")
         assert menu_clicks == [{"id": "emergency"}]
 
         loop.call(overlay.hide_overlay)

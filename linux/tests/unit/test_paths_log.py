@@ -104,9 +104,13 @@ def test_log_mirrors_to_stderr_on_request(lw_dirs, monkeypatch, capsys):
 
 
 def test_log_mirrors_message_only_under_journald(lw_dirs, monkeypatch, capsys):
+    """The message without the timestamp (journald adds its own), with a syslog priority prefix, and only
+    for a start, stop or error line (tests/unit/test_log_rotation.py has the full policy)."""
     monkeypatch.setenv("JOURNAL_STREAM", "8:12345")
-    log.log("for the journal")
-    assert capsys.readouterr().err == "for the journal\n"
+    log.log("daemon: stopped")
+    log.log("an ordinary line stays in the file")
+    assert capsys.readouterr().err == "<5>daemon: stopped\n"
+    assert "an ordinary line stays in the file" in paths.log_file().read_text()
 
 
 def test_version_flag(capsys):

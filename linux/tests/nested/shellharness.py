@@ -98,6 +98,15 @@ def live_shells():
     return frozenset((pid, info[2]) for pid, info in _procs() if info[0] == "gnome-shell" and _owned_by_me(pid))
 
 
+def session_shells():
+    """The gnome-shell processes of this user that are not nested headless sessions: the live desktop's.
+    Another nested session (a second test run at the same time) comes and goes and says nothing about it."""
+    def nested(pid):
+        return b"--headless" in _read(f"/proc/{pid}/cmdline").split(b"\0")
+    return frozenset((pid, info[2]) for pid, info in _procs()
+                     if info[0] == "gnome-shell" and _owned_by_me(pid) and not nested(pid))
+
+
 def processes_of(nr):
     """Processes that belong to the nested session in scratch directory `nr`: their runtime
     directory is `nr/rt` or `nr` appears in their command line (e.g. the stand-in bus)."""
@@ -207,6 +216,7 @@ class NestedShell:
         self.nr = None
         self.proc = None
         self.live_before = frozenset()
+        self.session_before = frozenset()
         self.command_log = []     # argv of every command this harness ran against a bus
         self._clients = []
         self._injector = None     # persistent rdinject.py --serve process
@@ -250,6 +260,7 @@ class NestedShell:
         if self.proc is not None:
             raise NestedError("already started")
         self.live_before = live_shells()
+        self.session_before = session_shells()
         base = tempfile.gettempdir()
         if len(base) > 40:        # keep NR/rt/nested-wl-0 far below the 107-byte socket path limit
             base = "/tmp"
@@ -300,6 +311,9 @@ class NestedShell:
         self._gsettings_set("org.gnome.desktop.session", "idle-delay", "uint32 0")
         self._gsettings_set("org.gnome.desktop.screensaver", "lock-enabled", "false")
         self._gsettings_set("org.gnome.desktop.notifications", "show-banners", "false")  # no unsafe-mode banner in screenshots
+        # A virtual pointer is created at (0, 0), which is the hot corner: with the corner on, the first
+        # click of a test sometimes opened the Overview (it took the keyboard focus and the click).
+        self._gsettings_set("org.gnome.desktop.interface", "enable-hot-corners", "false")
 
     def _wait_ready(self, timeout):
         """Wait for the Wayland socket, the private bus and unsafe mode (harness extension loaded)."""
@@ -404,10 +418,11 @@ class NestedShell:
         return "\n".join(chunks)
 
     def assert_live_shell_unchanged(self):
-        """The gnome-shell processes that existed before start are the ones that exist now."""
-        now = live_shells() - {(p.pid, p.start) for p in (processes_of(self.nr) if self.nr else [])}
-        if now != self.live_before:
-            raise NestedError(f"live gnome-shell changed: before {sorted(self.live_before)}, after {sorted(now)}")
+        """The gnome-shell processes of the desktop session that existed before start are the ones that
+        exist now. A nested headless shell of another test run is not part of the comparison."""
+        now = session_shells() - {(p.pid, p.start) for p in (processes_of(self.nr) if self.nr else [])}
+        if now != self.session_before:
+            raise NestedError(f"live gnome-shell changed: before {sorted(self.session_before)}, after {sorted(now)}")
 
     # ---------------------------------------------------------------- D-Bus on the private bus
     def gdbus(self, dest, path, method, *args, timeout=20):
@@ -549,5 +564,5 @@ def distinct_colors(path, step=4):
     return {img.getpixel((x, y)) for x in range(0, img.width, step) for y in range(0, img.height, step)}
 
 
-__all__ = ["NestedShell", "NestedError", "RefusedBus", "TestWindow", "live_shells", "processes_of",
+__all__ = ["NestedShell", "NestedError", "RefusedBus", "TestWindow", "live_shells", "session_shells", "processes_of",
            "load_png", "png_size", "sample_pixels", "region_colors", "distinct_colors", "SCREEN_SIZE"]
