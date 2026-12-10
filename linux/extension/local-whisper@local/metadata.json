@@ -1,0 +1,7 @@
+{
+  "uuid": "local-whisper@local",
+  "name": "local-whisper",
+  "description": "Top-bar icon, menu and recording overlay for the local-whisper dictation daemon (a client of its UI socket, protocol 1).",
+  "shell-version": ["50"],
+  "version": 1
+}
