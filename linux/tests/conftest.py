@@ -11,8 +11,10 @@ and on request:
   run              `run(coro, timeout=30)`: asyncio.run with a hang guard (pytest-asyncio
                    is not installed). Also importable as `from tests.conftest import run`.
 
-Marker policy: `oracle` and `server` tests are skipped when their prerequisite is missing,
-unless the marker is named in `-m`, in which case a missing prerequisite fails the test.
+Marker policy: `oracle`, `server` and `wake` tests are skipped when their prerequisite is missing,
+unless the marker is named in `-m`, in which case a missing prerequisite fails the test. `wake`
+needs a throwaway venv with openWakeWord (LW_TEST_WAKE_VENV, built by `tools/wake-setup.sh` with
+LW_WAKE_VENV pointing outside the owner's home); the real `~/.local-whisper/wake-venv` is never used.
 `pipewire`, `nested` and `xvfb` tests touch the live machine's audio or display stack, so
 they run only when named in `-m`.
 """
@@ -35,6 +37,7 @@ import pytest
 
 SERVER_ADDR = ("127.0.0.1", 8003)
 OPT_IN_MARKERS = ("pipewire", "nested", "xvfb")
+WAKE_VENV_ENV = "LW_TEST_WAKE_VENV"
 
 
 # ------------------------------------------------------------------ coroutine helper
@@ -74,6 +77,13 @@ def _lua_available():
         return False
 
 
+def wake_venv_python():
+    """The interpreter of the venv named by LW_TEST_WAKE_VENV, or None when it is not set or has none."""
+    venv = os.environ.get(WAKE_VENV_ENV)
+    python = Path(venv) / "bin" / "python" if venv else None
+    return python if python is not None and python.is_file() and os.access(python, os.X_OK) else None
+
+
 def _mac_history_available():
     """The upstream Lua is read with `git show <commit>:hammerspoon/init.lua`, so it needs the history."""
     from tests.oracle import lua_oracle
@@ -82,7 +92,8 @@ def _mac_history_available():
 
 def pytest_collection_modifyitems(config, items):
     cache = {}
-    checks = {"server": _server_up, "lua": _lua_available, "history": _mac_history_available}
+    checks = {"server": _server_up, "lua": _lua_available, "history": _mac_history_available,
+              "wake": lambda: wake_venv_python() is not None}
 
     def available(kind):
         if kind not in cache:
@@ -95,7 +106,8 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.skip(reason=f"opt-in: run with -m {marker}"))
         for marker, kind, why in (("server", "server", "no whisper server on 127.0.0.1:8003"),
                                   ("oracle", "lua", "reference Lua not available: liblua5.3.so.0 is not installed"),
-                                  ("oracle", "history", "reference Lua not available: needs git history with 6321b2c")):
+                                  ("oracle", "history", "reference Lua not available: needs git history with 6321b2c"),
+                                  ("wake", "wake", f"no wake-word venv: set {WAKE_VENV_ENV} to one built by tools/wake-setup.sh")):
             if item.get_closest_marker(marker) and not _marker_selected(config, marker) and not available(kind):
                 item.add_marker(pytest.mark.skip(reason=why))
 

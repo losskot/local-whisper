@@ -31,11 +31,17 @@ nested-session test. `--no-hotkey` does not read `/dev/input`.
 
 Protocol methods served (ARCHITECTURE 5 plus what T11 needs): `ping`, `state.get`, `settings.get`,
 `settings.set`, `settings.cycle`, `menu.open`, `menu.click`, `overlay.click`, `emergency_stop`,
-`last_insert`, and with `--test-hooks` `feed` and `inject`. Events pushed: `state`, `overlay`,
+`last_insert`, `wake.trigger`, and with `--test-hooks` `feed` and `inject`. Events pushed: `state`, `overlay`,
 `menu`, `notify`. The menu model and the click handling are `menu.py`; the daemon pushes a `menu`
 event on a change of the icon, after every setting change and menu click that wrote a file, when a
 dictation is added to the recent list, and on every `menu.open` (which also answers with the model). Requests made to clients: `focus.get` (polled), `clipboard.set`, `keys.send`,
 `text.type` (the shell insertion backend).
+
+Voice trigger (optional, SPEC 12, `wake.py`): the daemon supervises the listener pipeline (the recorder
+in raw mode piped into `wake_listener` of the venv `~/.local-whisper/wake-venv`) from the menu item
+`Voice trigger`, gates it on mains power and a lit screen, and serves the request `wake.trigger` that
+the listener calls to start a dictation like a key press. The listener is stopped first at shutdown.
+Under `--test-hooks` the real pipeline is never started (the microphone is the owner's).
 
 Fallback UI: when no `shell` client is connected 10 s after start (or after the last one left),
 `FallbackUi` starts `python3 -m ui_gtk3` (the GTK3 tray and overlay client) and ends it when a
@@ -72,6 +78,7 @@ from .notify import TITLE, Notifier
 from .overlay_model import OverlayModel
 from .sounds import SoundPlayer
 from .uiserver import PROTO, UiRequestFailed, UiServer
+from .wake import WakeSupervisor, WakeUnavailable
 
 EX_TEMPFAIL = 75                    # "already running": the unit does not restart on it
 LOCK_NAME = "daemon.lock"
@@ -88,6 +95,15 @@ SETTINGS_READ = {
     "mic": lambda: config.get_mic() or "",
     "trigger": config.get_trigger_spec,
 }
+
+
+def _no_listener(word, device):
+    """`WakeSupervisor` commands under `--test-hooks`: the real listener opens the microphone."""
+    raise WakeUnavailable("disabled under --test-hooks")
+
+
+async def _no_screen_probe():
+    return None
 
 
 class AlreadyRunning(Exception):
@@ -311,12 +327,12 @@ class DaemonUi(OverlayModel):
 class Daemon:
     """`start()`, then `stop()`; `serve()` is both around a stop signal. The injectable parts
     (`recorder_factory`, `hotkey_factory(controller, tracker)`, `focus`, `timings`, `spawn` for
-    sounds and notifications, `runner` for the insertion commands, `socket_path`) are what the
-    tests replace; the defaults are the real ones."""
+    sounds and notifications, `runner` for the insertion commands, `socket_path`, `wake_options` for the
+    voice trigger) are what the tests replace; the defaults are the real ones."""
 
     def __init__(self, options=None, *, recorder_factory=None, hotkey_factory=None, focus=None, timings=None,
                  spawn=None, runner=None, socket_path=None, focus_active_secs=0.1, focus_idle_secs=0.5,
-                 fallback_delay=FALLBACK_UI_DELAY_SECS, fallback_spawn=None):
+                 fallback_delay=FALLBACK_UI_DELAY_SECS, fallback_spawn=None, wake_options=None):
         self.options = options or Options()
         self._recorder_factory = recorder_factory
         self._hotkey_factory = hotkey_factory
@@ -327,7 +343,10 @@ class Daemon:
         self._socket_path = socket_path
         self._focus_secs = (focus_active_secs, focus_idle_secs)
         self._fallback = (fallback_delay, fallback_spawn)
+        self._wake_options = dict(wake_options or {})      # WakeSupervisor keywords (tests: commands, probes, timings)
         self.fallback = None
+        self.wake = None
+        self.focus_provider = None
         self.server = None
         self.controller = None
         self.ui = None
@@ -399,11 +418,24 @@ class Daemon:
         self.inserter = InserterSwitch(self.memory if opts.inserter_kind() == "memory" else self.real_inserter,
                                        self.clipboard_log.append)
         self.hooks = ActionHooks(inserter=self.inserter, notify=self.notify)
+        wake_options = dict(self._wake_options)
+        if opts.test_hooks:
+            wake_options.setdefault("commands", _no_listener)
+            wake_options.setdefault("screen_probe", _no_screen_probe)
+        self.wake = WakeSupervisor(controller=lambda: self.controller, play_sound=self.play_sound,
+                                   on_change=self._wake_changed, socket_path=lambda: self.server.path,
+                                   **wake_options)
         self.menu = Menu(is_recording=lambda: bool(self.controller and self.controller.is_recording),
                          paste=self._paste_recent, notify=self.notify, emergency_stop=lambda: self.controller.emergency_stop(),
-                         reload_actions=self.hooks.reload)
+                         reload_actions=self.hooks.reload, wake=self.wake)
 
-        self.spec = hotkey.load_spec()
+        self.spec, rejected = hotkey.load_spec_checked()
+        if rejected is not None:
+            # The Mac posts this and stops (M:156); a daemon that cannot take a key press is no use
+            # to anybody, so here it says the same and carries on with the default trigger.
+            text = f"ERROR: Invalid TRIGGER_KEY: {rejected}"
+            log(f"trigger: {text} - using {self.spec.label}")
+            self.notify(text)
         self.tracker = hotkey.HoldTracker(self.spec, config.load_api_config().get(
             "chord_guard_ms", hotkey.DEFAULT_CHORD_GUARD_MS))
         self.ui = DaemonUi(self)
@@ -416,6 +448,7 @@ class Daemon:
             focus = FocusChain(UiFocus(self.focus_cache.fetch))      # never the live accessibility bus
         else:
             focus = default_focus(self.focus_cache.fetch)
+        self.focus_provider = focus
         self.controller = Controller(
             recorder_factory=self._recorder_factory or default_recorder_factory(), ui=self.ui, focus=focus,
             play_sound=self.play_sound, notify=self.notify, clipboard=self.inserter.clipboard,
@@ -444,6 +477,9 @@ class Daemon:
         self.notify(self.loaded_text(actions_on))
         self._last_icon = self.menu.icon()
         self._push_state()
+        self.wake.attach()
+        if config.get_wake_enabled():
+            self.wake.start("enabled at load")
 
     def loaded_text(self, actions_on) -> str:
         """The start-up notification (SPEC 11.3, M:2856)."""
@@ -466,6 +502,8 @@ class Daemon:
         log("daemon: stopped")
 
     async def _teardown(self):
+        if self.wake is not None:
+            await self.wake.shutdown()              # SPEC 13.2: the listener first, it holds the microphone
         if self.fallback is not None:
             self.fallback.stop()
         if self.reader is not None:
@@ -486,6 +524,7 @@ class Daemon:
                     await asyncio.wait_for(rec.wait(), RECORDER_EXIT_SECS)
                 except TimeoutError:
                     log("daemon: the recorder did not exit in time")
+        self._close_focus()
         if self.menu is not None:
             self.menu.shutdown()
         if self.ui is not None:
@@ -495,6 +534,18 @@ class Daemon:
         if self._lock_fd is not None:
             os.close(self._lock_fd)
             self._lock_fd = None
+
+    def _close_focus(self):
+        """End what the focus provider holds: the AT-SPI helper is a child process and must not
+        outlive the daemon."""
+        provider, self.focus_provider = self.focus_provider, None
+        close = getattr(provider, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception as exc:
+            log(f"daemon: closing the focus provider failed ({exc.__class__.__name__}: {exc})")
 
     async def serve(self):
         """Run until SIGTERM, SIGINT or SIGHUP, then shut down."""
@@ -590,6 +641,11 @@ class Daemon:
         if self.fallback is not None:
             self.fallback.client_closed(client)
 
+    def _wake_changed(self):
+        """The voice trigger started, stopped or paused: the menu shows its status."""
+        if self.controller is not None and self.menu is not None and not self._stopped:
+            self.push_menu()
+
     def _focus_active(self) -> bool:
         ctl = self.controller
         return bool(ctl is not None and (ctl.phase != IDLE or ctl.trigger_held() or ctl.inserting))
@@ -604,6 +660,8 @@ class Daemon:
                       "test_hooks": self.options.test_hooks,
                       "inserter": "memory" if self.inserter.target is self.memory else "real",
                       "keyboards": len(getattr(self.reader, "devices", ())),
+                      "wake": {"installed": self.wake.installed, "enabled": config.get_wake_enabled(),
+                               "running": self.wake.running},
                       "clients": [{"client": c.kind, "caps": sorted(c.caps)} for c in self.server.clients]})
         return event
 
@@ -621,6 +679,7 @@ class Daemon:
         reg("overlay.click", self._overlay_click)
         reg("emergency_stop", self._emergency_stop)
         reg("last_insert", self._last_insert)
+        reg("wake.trigger", self._wake_trigger)
         reg("feed", self._feed)
         reg("inject", self._inject)
 
@@ -704,6 +763,11 @@ class Daemon:
 
     def _emergency_stop(self, client, params):
         return {"rescued": self.controller.emergency_stop() is not None}
+
+    def _wake_trigger(self, client, params):
+        """`wake.trigger {"word", "score"}` from the listener: a voice-started dictation. Answers at
+        once, the recording is started by the same call a key press makes."""
+        return self.wake.voice_trigger()
 
     def _last_insert(self, client, params):
         last = self.inserter.last

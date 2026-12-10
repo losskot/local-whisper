@@ -77,3 +77,35 @@ def test_unmarked_tests_are_untouched():
     item = FakeItem()
     apply("", item, server_up=False, lua_up=False)
     assert item.added == []
+
+
+def test_wake_tests_skip_without_the_venv_unless_selected(monkeypatch, tmp_path):
+    monkeypatch.delenv("LW_TEST_WAKE_VENV", raising=False)
+    quiet, loud = FakeItem("wake"), FakeItem("wake")
+    apply("", quiet)
+    assert quiet.added and "LW_TEST_WAKE_VENV" in quiet.added[0] and "wake-setup.sh" in quiet.added[0]
+    apply("wake", loud)
+    assert loud.added == []                         # named in -m: a missing venv fails the test instead
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    python = bin_dir / "python"
+    python.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("LW_TEST_WAKE_VENV", str(tmp_path / "venv"))
+    not_executable = FakeItem("wake")
+    apply("", not_executable)
+    assert not_executable.added                     # a file without the execute bit is no interpreter
+    python.chmod(0o755)
+    ready = FakeItem("wake")
+    apply("", ready)
+    assert ready.added == []
+
+
+def test_the_wake_venv_is_never_taken_from_the_owners_home(monkeypatch, tmp_path):
+    """Only LW_TEST_WAKE_VENV counts: a venv at the real default location does not unlock the tests."""
+    mod = conftest_module()
+    monkeypatch.delenv("LW_TEST_WAKE_VENV", raising=False)
+    monkeypatch.setenv("LW_HOME", str(tmp_path))
+    (tmp_path / "wake-venv" / "bin").mkdir(parents=True)
+    (tmp_path / "wake-venv" / "bin" / "python").write_text("#!/bin/sh\n")
+    (tmp_path / "wake-venv" / "bin" / "python").chmod(0o755)
+    assert mod.wake_venv_python() is None

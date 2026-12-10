@@ -151,14 +151,20 @@ class TriggerSpec:
         return "+".join(self.names)
 
 
-def load_spec() -> TriggerSpec:
-    """The trigger of the settings file; an unusable value is logged and replaced (SPEC 2)."""
-    text = config.get_trigger_spec()
+def load_spec_checked():
+    """`(spec, rejected)`: the trigger of the settings file, and the text of the file when it was
+    refused and replaced by the default (None otherwise). Each refusal is logged."""
+    text, rejected = config.get_trigger_check()
     try:
-        return TriggerSpec.parse(text)
+        return TriggerSpec.parse(text), rejected
     except ValueError as exc:
         log(f"trigger: invalid trigger {text!r} ({exc}) - using {DEFAULT_TRIGGER}")
-        return TriggerSpec.parse(DEFAULT_TRIGGER)
+        return TriggerSpec.parse(DEFAULT_TRIGGER), rejected or text
+
+
+def load_spec() -> TriggerSpec:
+    """The trigger of the settings file; an unusable value is logged and replaced (SPEC 2)."""
+    return load_spec_checked()[0]
 
 
 # ------------------------------------------------------------------ HoldTracker

@@ -233,18 +233,24 @@ def _trigger_name_known(name) -> bool:
     return ("KEY_" + name.upper()) in ecodes.ecodes
 
 
-def get_trigger_spec() -> str:
-    """Trigger key names joined by `+` (SPEC 4.2); an invalid value is logged and
-    replaced by `rightctrl`. The parsed form is hotkey.TriggerSpec.parse."""
+def get_trigger_check():
+    """`(spec, rejected)`: the trigger of the `trigger` file as `get_trigger_spec` returns it, and the
+    text of the file when it was refused (None when the file is fine or empty)."""
     raw = _squash(_read("trigger"))
     if not raw:
-        return DEFAULT_TRIGGER
+        return DEFAULT_TRIGGER, None
     spec = raw.lower()
     names = spec.split("+")
     if all(_trigger_name_known(n) for n in names):
-        return "+".join(names)
+        return "+".join(names), None
     log(f"trigger: invalid trigger {raw!r} - using {DEFAULT_TRIGGER}")
-    return DEFAULT_TRIGGER
+    return DEFAULT_TRIGGER, raw
+
+
+def get_trigger_spec() -> str:
+    """Trigger key names joined by `+` (SPEC 4.2); an invalid value is logged and
+    replaced by `rightctrl`. The parsed form is hotkey.TriggerSpec.parse."""
+    return get_trigger_check()[0]
 
 
 # ------------------------------------------------------------------- voice trigger settings

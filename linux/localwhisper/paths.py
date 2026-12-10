@@ -7,6 +7,7 @@ keeps away from the owner's real settings, archive and log:
   LW_STATE_DIR    replaces ~/.local/state/local-whisper (holds whisper-dictate.log)
   LW_RUNTIME_DIR  replaces $XDG_RUNTIME_DIR as the base of the socket and scratch
                   directories: <base>/local-whisper/ui.sock, <base>/whisper-dictate/
+  LW_WAKE_VENV    replaces <LW_HOME>/wake-venv, the environment of the voice-trigger listener
 
 The functions resolve the environment at call time. The upper-case names
 (LW_HOME, STATE_DIR, RUNTIME_DIR, ARCHIVE_DIR, LOG_FILE, SOCKET_PATH,
@@ -51,6 +52,18 @@ def runtime_dir() -> Path:
 def archive_dir() -> Path:
     """Permanent audio archive; nothing in the program ever deletes from it."""
     return lw_home() / "voice-archive"
+
+
+def wake_venv() -> Path:
+    """The voice-trigger listener's virtual environment, built by `tools/wake-setup.sh`."""
+    configured = _env("LW_WAKE_VENV")
+    if configured:
+        return Path(os.path.abspath(os.path.expanduser(configured)))
+    return lw_home() / "wake-venv"
+
+
+def wake_python() -> Path:
+    return wake_venv() / "bin" / "python"
 
 
 def log_file() -> Path:

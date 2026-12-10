@@ -16,6 +16,12 @@ default) is `pw` when `pw-record` is installed and `ffmpeg` otherwise. With `--d
 refuses to fall back to the default microphone (`node.dont-fallback`); `ffmpeg` cannot
 detect a missing device, PulseAudio falls back silently.
 
+With `-` as OUTDIR the recorder writes the raw stream itself to stdout and nothing else: no
+chunk files, no `READY`, `chunk` or `CAPTURED` lines (the voice trigger's listener reads it,
+SPEC 12; the Mac's `lw-record -`). The same signals stop it with exit 0, a reader that closed
+the pipe stops it too (silently, exit 0), so a listener that died takes the capture with it, and
+a capture program that dies by itself gives exit code 1 as above.
+
 The second half of the module is the daemon side: `RecorderProcess` spawns the recorder in
 its own process group, parses `READY` and the `CAPTURED` tail and writes the health line
 (`recording: captured %.2fs of %.2fs wall (%.0f%%)`, M:2321-2337).
@@ -321,10 +327,58 @@ def record(out_dir, source, console, stop):
     return 0
 
 
+def _write_all(fd, data, stop):
+    """Write all of `data` to `fd`; False when the reader is gone or `stop` was set while the pipe
+    was full. The descriptor is non-blocking (see `record_pcm`), so a reader that stalls cannot
+    hold the process past a SIGTERM."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except BlockingIOError:
+            if stop.is_set():
+                return False
+            select.select([], [fd], [], 0.2)
+            continue
+        except (BrokenPipeError, OSError):
+            return False
+        view = view[written:]
+    return True
+
+
+def record_pcm(source, stop, fd=1):
+    """Raw mode: s16le from `source` straight to `fd` until the source ends, `stop` is set or the
+    reader closes the pipe. Returns the exit status (0 unless the capture program died)."""
+    try:
+        os.set_blocking(fd, False)
+    except OSError:
+        pass
+    ended = False
+    try:
+        while True:
+            data = source.read(stop)
+            if data is None:
+                _write_all(fd, source.drain(), stop)
+                break
+            if not data:
+                ended = True
+                break
+            if not _write_all(fd, data, stop):
+                break
+    finally:
+        source.close()
+    if ended and source.eof_is_error and not stop.is_set():
+        Console.warn("%s exited early (code %s): %s"
+                     % (source.name, source.returncode, source.stderr_tail or "no error output"))
+        return 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m localwhisper.recorder",
                                      description="Record 16 kHz mono audio into 1 s WAV chunks.")
-    parser.add_argument("outdir", help="directory for chunk_NNN.wav (created when missing)")
+    parser.add_argument("outdir", help="directory for chunk_NNN.wav (created when missing); "
+                                       "`-` writes the raw s16le stream to stdout instead")
     parser.add_argument("--device", default="", help="PipeWire node.name of the microphone (default: system default)")
     parser.add_argument("--source", default="auto", help="auto, pw, ffmpeg or file:WAV (default auto)")
     parser.add_argument("--speed", type=float, default=1.0,
@@ -336,8 +390,10 @@ def main(argv=None):
     stop = StopFlag()
     stop.install()
     console = Console(stop)
+    raw = args.outdir == "-"
     try:
-        os.makedirs(args.outdir, exist_ok=True)
+        if not raw:
+            os.makedirs(args.outdir, exist_ok=True)
         source = make_source(args.source, args.device or None, args.speed)
     except OSError as exc:
         console.warn("cannot create %s: %s" % (args.outdir, exc))
@@ -345,6 +401,8 @@ def main(argv=None):
     except SourceError as exc:
         console.warn(str(exc))
         return exc.code
+    if raw:
+        return record_pcm(source, stop)
     return record(args.outdir, source, console, stop)
 
 

@@ -23,7 +23,7 @@ Programs used when present: `pw-record` (else `ffmpeg -f pulse`), `pw-play`, `wp
 
 The machine: Ubuntu 26.04.1, GNOME Shell 50.1, Wayland, Python 3.14.4, PipeWire 1.6.2, ffmpeg 8.0.1, a whisper.cpp server with `large-v3-turbo` on `127.0.0.1:8003` behind an archive proxy on `127.0.0.1:8002`.
 
-Verified by tests (`cd linux && python3 -m pytest -q`): the text and WAV logic against the original Lua; the whole pipeline from a WAV file to inserted text against the server on port 8003 (English, Russian, Ukrainian, silence, a 75 second file); the recorder against a virtual PipeWire microphone (`-m pipewire`); the daemon, its socket protocol and `lwctl`; the GTK3 fallback under Xvfb (`-m xvfb`); the extension's overlay and menu inside a nested headless GNOME Shell 50.1 on its own bus (`-m nested`); the installer scripts against a temporary home with a stub `systemctl`.
+Verified by tests (`cd linux && python3 -m pytest -q`): the text and WAV logic against the original Lua; the whole pipeline from a WAV file to inserted text against the server on port 8003 (English, Russian, Ukrainian, silence, a 75 second file); the recorder against a virtual PipeWire microphone (`-m pipewire`); the daemon, its socket protocol and `lwctl`; the GTK3 fallback under Xvfb (`-m xvfb`); the extension's overlay and menu inside a nested headless GNOME Shell 50.1 on its own bus (`-m nested`); the installer scripts against a temporary home with a stub `systemctl`; the voice trigger against the real openWakeWord model (`LW_TEST_WAKE_VENV=<venv built by tools/wake-setup.sh> python3 -m pytest -m wake`, skipped without it).
 
 Not verified: a hold on the real keyboard, paste into real applications and terminals under the `us` and `ua` layouts, the extension in the live session, and coexistence with VocaLinux. Those are the human checks in `docs/MORNING_CHECKLIST.md`.
 
@@ -59,7 +59,7 @@ lwctl status                                    # "trigger": the key the running
 lwctl get trigger                               # what the file says now, whether or not the daemon was restarted
 ```
 
-Names: `leftctrl rightctrl leftalt rightalt leftmeta rightmeta leftshift rightshift`, and any evdev key name in lower case without the `KEY_` prefix (`f9`, `capslock`). Join keys with `+` for a combo that needs every key held: `leftctrl+leftalt`. A wrong name logs `trigger: invalid trigger` and the default is used.
+Names: `leftctrl rightctrl leftalt rightalt leftmeta rightmeta leftshift rightshift`, and any evdev key name in lower case without the `KEY_` prefix (`f9`, `capslock`). Join keys with `+` for a combo that needs every key held: `leftctrl+leftalt`. A wrong name logs `trigger: invalid trigger`, posts the notification `ERROR: Invalid TRIGGER_KEY: <value>` (the Mac app posts it and stops; here the daemon carries on) and the default is used.
 
 The right-hand key of a pair does not trigger a left-hand setting. The daemon reads every keyboard device passively and never grabs one, so it works while VocaLinux holds the physical keyboards (it then reads VocaLinux's `(vocalinux)` clones). Devices named `ydotoold virtual device` are ignored.
 
@@ -89,7 +89,7 @@ Everything lives in `~/.local-whisper/` and is read when needed, so an edit appl
 | `no_capitalize` | one app id per line | absent | apps whose text keeps its first letter as spoken |
 | `hallucinations.txt` | one phrase per line | absent | extra phrases dropped as noise |
 | `actions.py` | Python hooks, see Voice commands | absent | reloaded when its modification time changes |
-| `wake`, `wake-model` | `on`/`off`, `hey_mycroft`, `hey_jarvis`, `hey_rhasspy` | off | the voice trigger is not built on Linux; the menu shows it as not installed |
+| `wake`, `wake-model` | `on`/`off`, `hey_mycroft`, `hey_jarvis`, `hey_rhasspy` | off, `hey_mycroft` | the voice trigger, see Voice trigger; the menu items write them and are disabled until `tools/wake-setup.sh` has run |
 | `voice-archive/` | one directory per recording | created at start | chunks of every recording; nothing deletes them |
 
 Log: `~/.local/state/local-whisper/whisper-dictate.log`, lines `[HH:MM:SS] message`, mode 0600 in a 0700 directory. At 5 MB it moves to `whisper-dictate.log.1` (one older file is kept). The journal (`journalctl --user -u local-whisper`) gets only the daemon's start, stop and error lines and tracebacks; what was dictated and window titles stay in the file. The settings and log directories can be redirected with `LW_HOME`, `LW_STATE_DIR` and `LW_RUNTIME_DIR`, which the tests do.
@@ -114,6 +114,28 @@ With `model` set to `API` a dictation goes through a chain: the `providers` list
 `kind` is `whispercpp` (a server with `POST /inference`) or `openai` (any server with an OpenAI-style `/v1/audio/transcriptions` URL; optional `api_key_file` with the key, mode 600, and `model`). The provider list is read at each dictation.
 
 Port 8002 or 8003: 8002 is an archiving proxy in front of the whisper server. It records every request, and the back-end order in its environment file starts with `elevenlabs` and `openai`, so audio sent there can leave this machine depending on that proxy's configuration. It is the default because VocaLinux and the Mac app use the same endpoint and because the proxy normalises quiet audio. Port 8003 is the bare local server: nothing is archived and nothing leaves the machine. To keep audio local, put `http://127.0.0.1:8003/inference` and `http://127.0.0.1:8003/health` in `url` and `health_url`. The tests and `lwctl feed` examples use 8003 only.
+
+## Voice trigger
+
+Optional hands-free start, off by default. A small classifier (openWakeWord, onnx backend) listens for one phrase, `hey mycroft` by default, and starts a dictation exactly as the trigger key does; transcription is unchanged and goes to whichever model is selected. Tapping the trigger key ends a voice-started dictation. Otherwise it ends itself: 8 s of silence after speech, 12 s when nobody starts talking, 10 min at most; none of these applies while the dictation is pinned from the overlay.
+
+Setup, once (needs the network, about 400 MB, nothing outside the venv is touched):
+
+```
+./tools/wake-setup.sh
+```
+
+It builds `~/.local-whisper/wake-venv` (numpy and onnxruntime live only there; the daemon stays standard library) and downloads the three pretrained models. openWakeWord is installed without its dependencies because release 0.6.0 requires `tflite-runtime` on Linux, which has no wheel for current Python; the onnx backend does not need it. `LW_WAKE_PYTHON` picks the interpreter, `LW_WAKE_VENV` or `LW_HOME` move the venv (the daemon reads the same variables).
+
+The menu items `Voice trigger` and `Wake word` read `not installed` and are disabled until the venv exists; the daemon looks again each time the menu opens, so no restart is needed. `Voice trigger` writes `wake`, `Wake word` writes `wake-model` and restarts a running listener. `lwctl status` shows `wake` with `installed`, `enabled` and `running`.
+
+What it listens to: the pinned microphone (`mic`, else the default) through the recorder in raw mode, `python3 -m localwhisper.recorder -`, which writes the 16 kHz mono s16le stream to stdout. That stream goes into `localwhisper/wake_listener.py`, run by the venv's Python. Both processes share one process group, so one signal ends both, and if either exits the other follows within half a second; the listener also ends when the daemon is gone. Only the selected word is armed. A frame (80 ms) quieter than RMS 40 is not evaluated, and the last 13 such frames are replayed into the model when sound arrives, so the start of the phrase is not cut. The detection threshold is 0.95; a detection is delivered over the daemon's socket as the request `wake.trigger` from a thread, so the audio loop never waits for it. The log lines start with `wake:`.
+
+It runs only on mains power (a machine without a battery counts as plugged in) and while the screen is on. Power comes from `/sys/class/power_supply`, the screen from the screensaver's `GetActive` on the session bus (`gdbus`), both looked at every 5 s while the feature is on, so the listener goes up or down up to 5 s after the change. When no screensaver answers, only the power gate applies and the log says `wake: screen state is not available`. The menu status says `ON · on battery` or `ON · paused` while it is held down. A listener that exits by itself (the microphone is gone, a model file is missing) is logged as `wake: listener exited, code=N` with the reason on the lines before it and is not restarted; toggle `Voice trigger` to try again.
+
+Choose the word by measuring: `tools/wake-score.sh 30` records 30 s while you say the candidates and prints the peak score and the number of frames over 0.95 for each word; `tools/wake-score.sh clip.wav` scores a 16 kHz mono file. A word that holds above 0.95 for several frames in a row is reliable, a single frame is a coin flip.
+
+Measured here with synthetic speech (Piper): `tests/audio/en_hey_mycroft.wav` scores 1.000 for `hey_mycroft` on 8 frames and at most 0.008 for the other two words, `en_hey_jarvis.wav` scores 0.999 for `hey_jarvis` on 8 frames and at most 0.002 for the others, and none of the other files in `tests/audio` scored above 0.11 for any word. Other synthetic voices differ (one `hey mycroft` clip scored 0.142), and a real voice differs again. The screensaver probe and the power gate are tested against fakes; the screen gate was not run against a live GNOME session.
 
 ## Voice commands
 
@@ -142,7 +164,7 @@ The paste chord is Ctrl+V, Ctrl+Shift+V in terminals, or what `paste_rules` says
 ## lwctl
 
 ```
-lwctl status              state, trigger, keyboards read, connected UI clients (JSON)
+lwctl status              state, trigger, keyboards read, voice trigger, connected UI clients (JSON)
 lwctl ping                pong
 lwctl get lang|model|output|enter|mic|trigger
 lwctl set lang ru         lang, model, output, enter, mic
@@ -161,7 +183,7 @@ Without a daemon `ping`, `status`, `get`, `set`, `cycle` and `emergency-stop` pr
 - `type` mode is best effort. Through the extension it types by key symbol and characters the active layout cannot produce may be dropped (the text is then also put on the clipboard). Without the extension it uses `ydotool type` for ASCII, which produces US-layout characters, and a paste for anything else. `paste` is the dependable mode.
 - Remote-desktop windows that sync the clipboard late need a `delay_ms` entry in `paste_rules`.
 - Insertion into applications that ignore Ctrl+V needs a `paste_rules` line.
-- The wake word, LLM refine, meeting notes and auto-stop on silence of the Mac app are not built.
+- LLM refine, meeting notes and auto-stop on silence of the Mac app are not built.
 - The extension cannot be reloaded in a running Wayland session; it contains no logic beyond rendering and four injection requests, so changes to behaviour only need a daemon restart.
 - A short silent recording can come back from whisper as `Thank you.` or `Продолжение следует...`; a built-in list and `hallucinations.txt` drop the known phrases, others are inserted.
 
@@ -176,7 +198,7 @@ Find the line in the log (`tail -f ~/.local/state/local-whisper/whisper-dictate.
 | `hotkey: no readable keyboard device found` | No keyboard could be opened. `id -nG` must list `input` in the session that runs the daemon (log out and in after adding the group); `python3 -m localwhisper.hotkey --list`. |
 | `hotkey: cannot open ... - is the user in the input group?` | Permission denied on a device; same check. |
 | `hotkey: python-evdev is not installed - hold-to-talk is off` | `python3 -c 'import evdev'` fails for `/usr/bin/python3`. |
-| `trigger: invalid trigger` | The `trigger` file holds an unknown key name; fix it and restart. |
+| `trigger: invalid trigger` and `trigger: ERROR: Invalid TRIGGER_KEY: ...` | The `trigger` file holds an unknown key name; the daemon used `rightctrl` and posted the same text as a notification. Fix the file and restart. |
 | `hotkey: another key went down right after the trigger - treated as a shortcut, cancelled` | The chord guard fired. Expected for shortcuts; set `chord_guard_ms` to 0 in `api.json` to disable it. |
 | `warmup: FAILED after ... attempts - audio device unresponsive` | The recorder never delivered audio; the overlay showed `Микрофон недоступен`. `wpctl status`; `lwctl get mic` (a pinned device that is gone reads as the default); `pw-record --rate 16000 --channels 1 --format s16 -a - \| head -c 32000 > /dev/null`. |
 | `recording: ERROR - could not start the recorder` | The recorder process did not start; the line names the exception. |
@@ -193,6 +215,11 @@ Find the line in the log (`tail -f ~/.local/state/local-whisper/whisper-dictate.
 | `focus: AT-SPI unavailable (...)` | Without the extension the accessibility bus is the only source of focus information, and it did not answer (the text in brackets says how the lookup helper process ended, for example `was killed by SIGABRT`). The focus check is skipped and the text is pasted. The line appears once per outage; the lookup is tried again after 2 s, then 4 s, up to every 60 s, and `focus: AT-SPI available again` marks the end. |
 | `ui: no Shell extension after ... started the GTK fallback UI` | Expected until the extension is enabled after a login. `lwctl status` lists the connected clients. |
 | `daemon: another daemon is already running - exiting` | A second instance; `systemctl --user status local-whisper`. |
+| `wake: venv missing at ...` | The voice trigger is on but `tools/wake-setup.sh` has not been run (or `LW_WAKE_VENV` points elsewhere). |
+| `wake: on battery, listener stays down` and `wake: the screen is off, listener stays down` | The power and screen gates; the listener starts by itself when they open. |
+| `wake: listener exited, code=` | The listener or its capture ended. The lines before it say why (`wake: cannot load ...`, `wake: recorder: ...`). Toggle `Voice trigger` in the menu to start it again. |
+| `wake: detected, starting dictation` and `wake: detection ignored, a dictation is already running` | A phrase was heard and started a dictation, or was heard while one was running. |
+| `wake: N.Ns of silence, stopping`, `wake: nothing was said within 12s, stopping` | The silence watch ended a voice-started dictation. |
 | `actions: could not load config` | `actions.py` has an error; hooks are off until it is fixed. |
 
 If the unit fails to start: `journalctl --user -u local-whisper -n 50`.
