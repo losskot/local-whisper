@@ -36,6 +36,11 @@ Protocol methods served (ARCHITECTURE 5 plus what T11 needs): `ping`, `state.get
 event on a change of the icon, after every setting change and menu click that wrote a file, when a
 dictation is added to the recent list, and on every `menu.open` (which also answers with the model). Requests made to clients: `focus.get` (polled), `clipboard.set`, `keys.send`,
 `text.type` (the shell insertion backend).
+
+Fallback UI: when no `shell` client is connected 10 s after start (or after the last one left),
+`FallbackUi` starts `python3 -m ui_gtk3` (the GTK3 tray and overlay client) and ends it when a
+`shell` client connects or the daemon stops. `--fallback-ui off` disables it; it is off under
+`--test-hooks` unless `--fallback-ui on` says otherwise.
 """
 
 import argparse
@@ -46,7 +51,9 @@ import fcntl
 import inspect
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 import types
 from collections import deque
@@ -70,6 +77,7 @@ EX_TEMPFAIL = 75                    # "already running": the unit does not resta
 LOCK_NAME = "daemon.lock"
 RECORDER_EXIT_SECS = 4.0            # how long shutdown waits for the recorder to be gone
 FEED_WARMUP_SECS = 5.0              # a `file:` recorder needs a moment to start: one warm-up attempt, not ten
+FALLBACK_UI_DELAY_SECS = 10.0        # no Shell extension this long after start: the GTK fallback UI is started
 HISTORY = 100                       # notifications and sounds remembered for `feed` and debugging
 
 SETTINGS_READ = {
@@ -91,6 +99,7 @@ class Options:
     test_hooks: bool = False
     hotkey: bool = True
     inserter: Optional[str] = None          # "real" or "memory"; None: memory under --test-hooks, else real
+    fallback_ui: bool = False               # start the GTK fallback UI (`main` turns it on; off for in-process daemons)
 
     def inserter_kind(self) -> str:
         return self.inserter or ("memory" if self.test_hooks else "real")
@@ -196,6 +205,86 @@ class FocusCache:
                 await asyncio.wait_for(self._wake.wait(), delay)
 
 
+class FallbackUi:
+    """Starts the GTK3 fallback UI (`linux/ui_gtk3`, PLAN T17) when no Shell extension is
+    connected `delay` seconds after the daemon started, or after the last one left, and ends it
+    when an extension connects, so the two never draw two overlays. Nothing starts while a `gtk`
+    client is already connected (one started by hand). A process that exits is only logged, not
+    restarted: a desktop with no X display would otherwise be retried for ever. `spawn(argv, env,
+    cwd)` returns a Popen-like object; tests replace it."""
+
+    LINUX_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def __init__(self, server, *, delay=FALLBACK_UI_DELAY_SECS, spawn=None, enabled=True):
+        self.server = server
+        self.delay = delay
+        self.enabled = enabled
+        self._spawn = spawn or self._popen
+        self._timer = None
+        self._stopped = False
+        self.proc = None
+
+    @staticmethod
+    def _popen(argv, env, cwd):
+        return subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, close_fds=True)
+
+    def start(self):
+        self._arm()
+
+    def stop(self):
+        self._stopped = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._end_child()
+
+    def client_connected(self, client):
+        if client.kind == "shell":
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if self.proc is not None and self.proc.poll() is None:
+                log("ui: a Shell extension connected - stopping the GTK fallback UI")
+            self._end_child()
+
+    def client_closed(self, client):
+        if client.kind == "shell":
+            self._arm()
+
+    def _arm(self):
+        if self.enabled and not self._stopped and self._timer is None:
+            self._timer = asyncio.get_running_loop().call_later(self.delay, self._fire)
+
+    def _fire(self):
+        self._timer = None
+        if any(c.kind in ("shell", "gtk") for c in self.server.clients):
+            return
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        env = dict(os.environ)
+        env["PYTHONPATH"] = self.LINUX_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        try:
+            self.proc = self._spawn([sys.executable, "-m", "ui_gtk3"], env, self.LINUX_DIR)
+        except OSError as exc:
+            log(f"ui: could not start the GTK fallback UI ({exc.__class__.__name__}: {exc})")
+            return
+        log(f"ui: no Shell extension after {self.delay:g} s - started the GTK fallback UI (pid {self.proc.pid})")
+        threading.Thread(target=self._reap, args=(self.proc,), daemon=True, name="lw-gtk-reap").start()
+
+    @staticmethod
+    def _reap(proc):
+        try:
+            log(f"ui: the GTK fallback UI exited (status {proc.wait()})")
+        except Exception:                       # a fake without wait(): nothing to reap
+            pass
+
+    def _end_child(self):
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+
 class DaemonUi(OverlayModel):
     """The overlay model of the controller, plus the pushes that depend on its events: the
     `state` event on a phase or lock change and the `menu` event when its icon changes or a
@@ -226,7 +315,8 @@ class Daemon:
     tests replace; the defaults are the real ones."""
 
     def __init__(self, options=None, *, recorder_factory=None, hotkey_factory=None, focus=None, timings=None,
-                 spawn=None, runner=None, socket_path=None, focus_active_secs=0.1, focus_idle_secs=0.5):
+                 spawn=None, runner=None, socket_path=None, focus_active_secs=0.1, focus_idle_secs=0.5,
+                 fallback_delay=FALLBACK_UI_DELAY_SECS, fallback_spawn=None):
         self.options = options or Options()
         self._recorder_factory = recorder_factory
         self._hotkey_factory = hotkey_factory
@@ -236,6 +326,8 @@ class Daemon:
         self._runner = runner
         self._socket_path = socket_path
         self._focus_secs = (focus_active_secs, focus_idle_secs)
+        self._fallback = (fallback_delay, fallback_spawn)
+        self.fallback = None
         self.server = None
         self.controller = None
         self.ui = None
@@ -296,7 +388,7 @@ class Daemon:
             log(f"api: could not write api.json ({exc.__class__.__name__})")
 
         self.server = UiServer(self._socket_path, snapshot=self.snapshot, on_hello=self._on_hello,
-                               version=__version__)
+                               on_close=self._on_close, version=__version__)
         self._register_handlers()
         self._notifier = Notifier(ui_send=self.server.notify, **({"spawn": self._spawn} if self._spawn else {}))
         self._player = SoundPlayer(**({"spawn": self._spawn} if self._spawn else {}))
@@ -333,6 +425,9 @@ class Daemon:
         recent.load()
         actions_on = self.hooks.log_startup()
         await self.server.start()
+        delay, spawn = self._fallback
+        self.fallback = FallbackUi(self.server, delay=delay, spawn=spawn, enabled=opts.fallback_ui)
+        self.fallback.start()
         self._poll_task = asyncio.ensure_future(self.focus_cache.run())
         self.controller.start()
         if opts.hotkey:
@@ -371,6 +466,8 @@ class Daemon:
         log("daemon: stopped")
 
     async def _teardown(self):
+        if self.fallback is not None:
+            self.fallback.stop()
         if self.reader is not None:
             self.reader.stop()
         if self._poll_task is not None:
@@ -484,8 +581,14 @@ class Daemon:
             self.push_menu()
 
     def _on_hello(self, client):
+        if self.fallback is not None:
+            self.fallback.client_connected(client)
         if client.has("focus"):
             self.focus_cache.kick()
+
+    def _on_close(self, client):
+        if self.fallback is not None:
+            self.fallback.client_closed(client)
 
     def _focus_active(self) -> bool:
         ctl = self.controller
@@ -684,6 +787,9 @@ def build_parser():
     parser.add_argument("--test-hooks", action="store_true",
                         help="enable the feed and inject requests; in-memory insertion, no sounds, no desktop notifications")
     parser.add_argument("--no-hotkey", action="store_true", help="do not read /dev/input")
+    parser.add_argument("--fallback-ui", choices=("auto", "on", "off"), default="auto",
+                        help="start the GTK fallback UI when no Shell extension connects within 10 s "
+                             "(default auto: on, except with --test-hooks)")
     parser.add_argument("--inserter", choices=("real", "memory"), default=None,
                         help="insertion backend (default: memory with --test-hooks, else real)")
     return parser
@@ -695,7 +801,8 @@ async def run(options):
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    options = Options(test_hooks=args.test_hooks, hotkey=not args.no_hotkey, inserter=args.inserter)
+    options = Options(test_hooks=args.test_hooks, hotkey=not args.no_hotkey, inserter=args.inserter,
+                      fallback_ui=args.fallback_ui == "on" or (args.fallback_ui == "auto" and not args.test_hooks))
     try:
         asyncio.run(run(options))
     except AlreadyRunning as exc:
