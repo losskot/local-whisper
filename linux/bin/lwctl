@@ -1,0 +1,5 @@
+#!/bin/sh
+# lwctl: command line of the local-whisper daemon (status, get, set, cycle, emergency-stop,
+# last-insert, feed, ping). Same as `python3 -m localwhisper.cli`.
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$(dirname "$here")${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m localwhisper.cli "$@"

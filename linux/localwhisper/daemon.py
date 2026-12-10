@@ -1,0 +1,689 @@
+"""The daemon (`python -m localwhisper`, ARCHITECTURE 4 and 5, SPEC 13): one asyncio process that
+owns the hotkey, the recording state machine, the pipeline, the insertion and the UI socket.
+
+Wiring (each collaborator is built here and handed to the next, none is looked up globally):
+
+    evdev keyboards -> hotkey.EvdevReader -> Controller.press / release
+    Controller -> RecorderProcess (recorder.py), PipelineManager (providers chain), InserterSwitch
+                  (insert.Inserter or the in-memory sink), ActionHooks, SoundPlayer, Notifier
+    Controller.ui = DaemonUi (the overlay model) -> UiServer.broadcast -> every client
+    UiServer requests -> Daemon handlers (state, settings, menu, overlay clicks, feed, ...)
+    UiFocus fetches from FocusCache, which polls the focus-capable client (see there)
+
+Start-up order (SPEC 13.1): create the directories (the archive among them) and take the single
+instance lock, write a default api.json when there is none, build the controller (which moves a
+leftover scratch directory into the archive), load the recent dictations and the action hooks
+(`actions: enabled|disabled`), open the UI socket, start the sleep detector and the hotkey, log
+`loaded (trigger=..., lang=..., output=..., model=..., mic=...)` and post the Loaded notification.
+Shutdown (SPEC 13.2): stop the hotkey, cancel the timers, terminate the recorder and wait until it
+is gone, close the clients, remove the socket and release the lock. SIGTERM, SIGINT and SIGHUP
+all do that and the exit code is 0.
+
+Single instance: an exclusive `flock` on `daemon.lock` in the socket directory, held for the life
+of the process. A second daemon exits with status 75 (`systemd/local-whisper.service` does not
+restart that). A socket file left by a crashed daemon is replaced.
+
+Options: `--test-hooks` enables the requests `feed` and `inject` (ARCHITECTURE 9.1) and keeps the
+daemon away from the desktop: the default inserter is the in-memory sink, sounds are only
+recorded, notifications go to UI clients with the `notify` capability and nowhere else, and focus
+comes from the UI client only (no AT-SPI). `--inserter real` brings the real insertion back for a
+nested-session test. `--no-hotkey` does not read `/dev/input`.
+
+Protocol methods served (ARCHITECTURE 5 plus what T11 needs): `ping`, `state.get`, `settings.get`,
+`settings.set`, `settings.cycle`, `menu.open`, `menu.click`, `overlay.click`, `emergency_stop`,
+`last_insert`, and with `--test-hooks` `feed` and `inject`. Events pushed: `state`, `overlay`,
+`menu`, `notify`. Requests made to clients: `focus.get` (polled), `clipboard.set`, `keys.send`,
+`text.type` (the shell insertion backend).
+"""
+
+import argparse
+import asyncio
+import contextlib
+import dataclasses
+import fcntl
+import inspect
+import os
+import signal
+import sys
+import time
+import types
+from collections import deque
+from dataclasses import dataclass
+from typing import Optional
+
+from . import __version__, config, hotkey, paths, recent
+from .actions import ActionHooks
+from .cli import FeedError, drive_dictation, feed_result, override_backend_factory, recording_factory
+from .controller import IDLE, Controller, MemoryInserter, Timings, default_recorder_factory
+from .focus import FocusChain, UiFocus, default_focus, signature_text
+from .insert import Inserter
+from .log import log
+from .notify import TITLE, Notifier
+from .overlay_model import OverlayModel
+from .sounds import SoundPlayer
+from .uiserver import PROTO, UiRequestFailed, UiServer
+
+EX_TEMPFAIL = 75                    # "already running": the unit does not restart on it
+LOCK_NAME = "daemon.lock"
+RECORDER_EXIT_SECS = 4.0            # how long shutdown waits for the recorder to be gone
+FEED_WARMUP_SECS = 5.0              # a `file:` recorder needs a moment to start: one warm-up attempt, not ten
+HISTORY = 100                       # notifications and sounds remembered for `feed` and debugging
+
+SETTINGS_READ = {
+    "lang": config.get_lang,
+    "model": config.get_model_name,
+    "output": config.get_output_mode,
+    "enter": lambda: "on" if config.get_enter_mode() else "off",
+    "mic": lambda: config.get_mic() or "",
+    "trigger": config.get_trigger_spec,
+}
+
+
+class AlreadyRunning(Exception):
+    """Another daemon holds the lock."""
+
+
+@dataclass
+class Options:
+    test_hooks: bool = False
+    hotkey: bool = True
+    inserter: Optional[str] = None          # "real" or "memory"; None: memory under --test-hooks, else real
+
+    def inserter_kind(self) -> str:
+        return self.inserter or ("memory" if self.test_hooks else "real")
+
+
+# ================================================================ pieces
+
+def acquire_lock(path):
+    """The single-instance lock: an exclusive `flock` on `path`, held until the returned file
+    descriptor is closed (the process ends). Raises AlreadyRunning."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise AlreadyRunning(str(path)) from None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+class InserterSwitch:
+    """What the controller and the action hooks hold as `inserter`: the real `insert.Inserter` or
+    the in-memory sink, switchable at run time (`inject`). It remembers the last successful
+    insertion for `last_insert`, and gives the controller a `clipboard(text)` rescue that works
+    for both targets. Every other attribute (`press_enter`, `keystroke`, `copy`) is the target's."""
+
+    def __init__(self, target, rescue):
+        self.target = target
+        self.last = None                    # {"text", "mode", "time"}
+        self._rescue = rescue
+
+    async def insert(self, text, mode="paste", app=None):
+        result = self.target.insert(text, mode, app)
+        if inspect.isawaitable(result):
+            result = await result
+        self.last = {"text": text, "mode": mode, "time": time.time()}
+        return result
+
+    def clipboard(self, text):
+        fn = getattr(self.target, "clipboard", None)
+        if fn is None:
+            self._rescue(text)
+        else:
+            fn(text)
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["target"], name)
+
+
+class FocusCache:
+    """`fetch()` for `focus.UiFocus`. The controller asks for the focus on the event loop thread
+    and must not wait for the client, so the daemon keeps the last `focus.get` answer of the
+    focus-capable client and refreshes it by polling: every `active_secs` while a dictation is
+    under way or the trigger is held, else every `idle_secs`. An answer older than `max_age`, or
+    no client with the capability, gives None (the provider chain then falls to AT-SPI). The
+    value is therefore at most one poll interval plus a round trip old: 0.1 s from the key press
+    to the end of the insertion, which is where the focus signature of SPEC 8.3 is compared."""
+
+    def __init__(self, server, *, is_active=lambda: False, active_secs=0.1, idle_secs=0.5, max_age=2.0,
+                 clock=time.monotonic):
+        self.server = server
+        self.is_active = is_active
+        self.active_secs = active_secs
+        self.idle_secs = idle_secs
+        self.max_age = max_age
+        self._clock = clock
+        self._value = None
+        self._stamp = None
+        self._wake = asyncio.Event()
+        self._warned = False
+
+    def fetch(self):
+        if self.server.client_with("focus") is None or self._stamp is None:
+            return None
+        return self._value if self._clock() - self._stamp <= self.max_age else None
+
+    def kick(self):
+        """Poll now (a focus-capable client just connected)."""
+        self._wake.set()
+
+    async def refresh(self):
+        client = self.server.client_with("focus")
+        if client is None or config.get_focus_check() == "off":
+            return
+        try:
+            self._value = await client.request("focus.get", {})
+            self._stamp = self._clock()
+            self._warned = False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._warned:
+                self._warned = True
+                log(f"focus: the UI client did not answer focus.get ({exc.__class__.__name__}: {exc})")
+
+    async def run(self):
+        while True:
+            self._wake.clear()
+            await self.refresh()
+            delay = self.active_secs if self.is_active() else self.idle_secs
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), delay)
+
+
+class DaemonUi(OverlayModel):
+    """The overlay model of the controller, plus the pushes that depend on its events: the
+    `state` event on a phase or lock change and the `menu` event when its icon changes."""
+
+    def __init__(self, daemon):
+        super().__init__(emit=daemon.emit_overlay)
+        self._daemon = daemon
+
+    def phase(self, name):
+        super().phase(name)
+        self._daemon.phase_changed()
+
+    def lock_changed(self, locked):
+        super().lock_changed(locked)
+        self._daemon.push_state()
+
+
+# ================================================================ the daemon
+
+class Daemon:
+    """`start()`, then `stop()`; `serve()` is both around a stop signal. The injectable parts
+    (`recorder_factory`, `hotkey_factory(controller, tracker)`, `focus`, `timings`, `spawn` for
+    sounds and notifications, `runner` for the insertion commands, `socket_path`) are what the
+    tests replace; the defaults are the real ones."""
+
+    def __init__(self, options=None, *, recorder_factory=None, hotkey_factory=None, focus=None, timings=None,
+                 spawn=None, runner=None, socket_path=None, focus_active_secs=0.1, focus_idle_secs=0.5):
+        self.options = options or Options()
+        self._recorder_factory = recorder_factory
+        self._hotkey_factory = hotkey_factory
+        self._focus = focus
+        self._timings = timings
+        self._spawn = spawn
+        self._runner = runner
+        self._socket_path = socket_path
+        self._focus_secs = (focus_active_secs, focus_idle_secs)
+        self.server = None
+        self.controller = None
+        self.ui = None
+        self.hooks = None
+        self.inserter = None            # the InserterSwitch
+        self.memory = None              # the in-memory sink
+        self.real_inserter = None
+        self.tracker = None
+        self.spec = None
+        self.reader = None
+        self.focus_cache = None
+        self.notifications = deque(maxlen=HISTORY)     # {"title", "text"}
+        self.sounds = deque(maxlen=HISTORY)
+        self.clipboard_log = []                        # rescued transcripts when the sink has no clipboard
+        self.started = False
+        self._lock_fd = None
+        self._poll_task = None
+        self._notifier = None
+        self._player = None
+        self._last_state = None
+        self._last_icon = None
+        self._feeding = False
+        self._feed_overlay = None          # while a feed runs: what the overlay showed, the sounds, the notifications
+        self._feed_sounds = None
+        self._feed_notes = None
+        self._stopped = False
+
+    # ------------------------------------------------------------ start and stop
+
+    async def start(self):
+        if self.started:
+            raise RuntimeError("the daemon is already started")
+        paths.ensure_dirs()
+        self._lock_fd = self._take_lock()
+        try:
+            await self._start()
+        except BaseException:
+            await self._teardown()
+            raise
+        self.started = True
+
+    def _take_lock(self):
+        try:
+            return acquire_lock(paths.socket_dir() / LOCK_NAME)
+        except AlreadyRunning:
+            log("daemon: another daemon is already running - exiting")
+            raise
+
+    async def _start(self):
+        opts = self.options
+        log(f"daemon: starting local-whisper {__version__} (pid {os.getpid()}"
+            f"{', test hooks on' if opts.test_hooks else ''})")
+        try:
+            if config.ensure_api_json():
+                log("api: wrote the default api.json")
+        except OSError as exc:
+            log(f"api: could not write api.json ({exc.__class__.__name__})")
+
+        self.server = UiServer(self._socket_path, snapshot=self.snapshot, on_hello=self._on_hello,
+                               version=__version__)
+        self._register_handlers()
+        self._notifier = Notifier(ui_send=self.server.notify, **({"spawn": self._spawn} if self._spawn else {}))
+        self._player = SoundPlayer(**({"spawn": self._spawn} if self._spawn else {}))
+
+        self.memory = MemoryInserter()
+        extra = {"runner": self._runner} if self._runner else {}
+        self.real_inserter = Inserter(self.server, notify=self.notify, **extra)
+        self.inserter = InserterSwitch(self.memory if opts.inserter_kind() == "memory" else self.real_inserter,
+                                       self.clipboard_log.append)
+        self.hooks = ActionHooks(inserter=self.inserter, notify=self.notify)
+
+        self.spec = hotkey.load_spec()
+        self.tracker = hotkey.HoldTracker(self.spec, config.load_api_config().get(
+            "chord_guard_ms", hotkey.DEFAULT_CHORD_GUARD_MS))
+        self.ui = DaemonUi(self)
+        active_secs, idle_secs = self._focus_secs
+        self.focus_cache = FocusCache(self.server, is_active=self._focus_active, active_secs=active_secs,
+                                      idle_secs=idle_secs)
+        if self._focus is not None:
+            focus = self._focus
+        elif opts.test_hooks:
+            focus = FocusChain(UiFocus(self.focus_cache.fetch))      # never the live accessibility bus
+        else:
+            focus = default_focus(self.focus_cache.fetch)
+        self.controller = Controller(
+            recorder_factory=self._recorder_factory or default_recorder_factory(), ui=self.ui, focus=focus,
+            play_sound=self.play_sound, notify=self.notify, clipboard=self.inserter.clipboard,
+            inserter=self.inserter, hooks=self.hooks, trigger_held=self.tracker.trigger_held,
+            timings=self._timings)
+
+        recent.load()
+        actions_on = self.hooks.log_startup()
+        await self.server.start()
+        self._poll_task = asyncio.ensure_future(self.focus_cache.run())
+        self.controller.start()
+        if opts.hotkey:
+            factory = self._hotkey_factory or (lambda ctl, tracker: hotkey.EvdevReader.for_controller(ctl, tracker))
+            self.reader = factory(self.controller, self.tracker)
+            if hotkey.evdev is None and self._hotkey_factory is None:
+                log("hotkey: python-evdev is not installed - hold-to-talk is off")
+            self.reader.start()
+        else:
+            log("hotkey: disabled by --no-hotkey")
+
+        log(f"loaded (trigger={self.spec}, lang={config.get_lang()}, output={config.get_output_mode()}, "
+            f"model={config.get_model_name()}, mic={config.get_mic_label()})")
+        self.notify(self.loaded_text(actions_on))
+        self._last_icon = self.menu_model()["icon"]
+        self._push_state()
+
+    def loaded_text(self, actions_on) -> str:
+        """The start-up notification (SPEC 11.3, M:2856)."""
+        enter = "⏎" if config.get_enter_mode() else ""
+        flag = " +actions" if actions_on else ""
+        return (f"Loaded ({config.get_lang().upper()} / {config.get_output_mode().upper()}{enter} / "
+                f"{config.get_model_name()}{flag}) - hold {self.spec.label}")
+
+    @staticmethod
+    def _loop_error(_loop, context):
+        log(f"daemon: unhandled error in the event loop: {context.get('message')} {context.get('exception')!r}")
+
+    async def stop(self):
+        """Shutdown (SPEC 13.2). Safe to call twice."""
+        if self._stopped:
+            return
+        self._stopped = True
+        log("daemon: shutting down")
+        await self._teardown()
+        log("daemon: stopped")
+
+    async def _teardown(self):
+        if self.reader is not None:
+            self.reader.stop()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            await asyncio.gather(self._poll_task, return_exceptions=True)
+            self._poll_task = None
+        ctl = self.controller
+        if ctl is not None:
+            rec = ctl.recorder
+            ctl.shutdown()
+            pending = list(ctl._tasks)                     # a recorder still being started is terminated when it appears
+            if pending:
+                await asyncio.wait(pending, timeout=RECORDER_EXIT_SECS)
+            if rec is not None:
+                try:
+                    await asyncio.wait_for(rec.wait(), RECORDER_EXIT_SECS)
+                except TimeoutError:
+                    log("daemon: the recorder did not exit in time")
+        if self.ui is not None:
+            self.ui.shutdown()
+        if self.server is not None:
+            await self.server.stop()
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    async def serve(self):
+        """Run until SIGTERM, SIGINT or SIGHUP, then shut down."""
+        loop = asyncio.get_running_loop()
+        stop = asyncio.Event()
+
+        def handler(sig):
+            log(f"daemon: received {signal.Signals(sig).name}")
+            stop.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            loop.add_signal_handler(sig, handler, sig)
+        loop.set_exception_handler(self._loop_error)
+        try:
+            await self.start()
+            await stop.wait()
+        finally:
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                loop.remove_signal_handler(sig)
+            if self.started:
+                await self.stop()
+
+    # ------------------------------------------------------------ notifications and sounds
+
+    def notify(self, text, title=TITLE):
+        """`notify(text)` of the controller. Under `--test-hooks` it only reaches UI clients that
+        announced `notify` and is remembered; otherwise a client with the capability or `notify-send`."""
+        self.notifications.append({"title": title, "text": str(text)})
+        if self._feed_notes is not None:
+            self._feed_notes.append(str(text))
+        if self.options.test_hooks:
+            self.server.notify(title, text)
+        else:
+            self._notifier(text, title)
+
+    def play_sound(self, name, volume=None):
+        """`play_sound(name, volume)` of the controller; only recorded under `--test-hooks`."""
+        self.sounds.append(name)
+        if self._feed_sounds is not None:
+            self._feed_sounds.append(name)
+        if not self.options.test_hooks:
+            self._player(name, volume)
+
+    # ------------------------------------------------------------ events towards the clients
+
+    def state_event(self) -> dict:
+        s = self.controller.state()
+        return {"t": "state", "recording": s["recording"], "warming": s["warming"], "locked": s["locked"],
+                "jobs": s["jobs"], "phase": s["phase"], "trigger_label": self.spec.label}
+
+    def menu_model(self) -> dict:
+        """The menu of SPEC 11.2. Only the header, `Reload Actions` and `Emergency Stop` exist
+        until the menu module (T13) replaces this body with the full structure."""
+        recording = bool(self.controller and self.controller.is_recording)
+        return {"icon": "recording" if recording else "idle",
+                "items": [{"id": "status", "type": "header", "title": "● Recording..." if recording else "Idle",
+                           "disabled": True},
+                          {"id": "separator:1", "type": "separator"},
+                          {"id": "actions:reload", "type": "item", "title": "Reload Actions"},
+                          {"id": "separator:2", "type": "separator"},
+                          {"id": "emergency", "type": "item", "title": "Emergency Stop"}]}
+
+    def menu_event(self) -> dict:
+        return {"t": "menu", **self.menu_model()}
+
+    def snapshot(self) -> list:
+        """What a client gets right after its hello."""
+        return [self.ui.snapshot(), self.menu_event(), self.state_event()]
+
+    def emit_overlay(self, snap):
+        self.server.broadcast(snap)
+        shown = self._feed_overlay
+        if shown is not None and snap["visible"] and (not shown or shown[-1] != snap["text"]):
+            shown.append(snap["text"])
+
+    def _push_state(self):
+        event = self.state_event()
+        if event != self._last_state:
+            self._last_state = event
+            self.server.broadcast(event)
+
+    push_state = _push_state
+
+    def push_menu(self):
+        event = self.menu_event()
+        self._last_icon = event["icon"]
+        self.server.broadcast(event)
+
+    def phase_changed(self):
+        self._push_state()
+        if self.controller is not None and self.menu_model()["icon"] != self._last_icon:
+            self.push_menu()
+
+    def _on_hello(self, client):
+        if client.has("focus"):
+            self.focus_cache.kick()
+
+    def _focus_active(self) -> bool:
+        ctl = self.controller
+        return bool(ctl is not None and (ctl.phase != IDLE or ctl.trigger_held() or ctl.inserting))
+
+    # ------------------------------------------------------------ status
+
+    def status(self) -> dict:
+        """`state.get` and `lwctl status`: the state event without its type, plus facts about the process."""
+        event = self.state_event()
+        del event["t"]
+        event.update({"daemon": __version__, "proto": PROTO, "pid": os.getpid(), "trigger": str(self.spec),
+                      "test_hooks": self.options.test_hooks,
+                      "inserter": "memory" if self.inserter.target is self.memory else "real",
+                      "keyboards": len(getattr(self.reader, "devices", ())),
+                      "clients": [{"client": c.kind, "caps": sorted(c.caps)} for c in self.server.clients]})
+        return event
+
+    # ------------------------------------------------------------ requests from the clients
+
+    def _register_handlers(self):
+        reg = self.server.register
+        reg("ping", lambda client, params: "pong")
+        reg("state.get", lambda client, params: self.status())
+        reg("settings.get", self._settings_get)
+        reg("settings.set", self._settings_set)
+        reg("settings.cycle", self._settings_cycle)
+        reg("menu.open", lambda client, params: self.menu_model())
+        reg("menu.click", self._menu_click)
+        reg("overlay.click", self._overlay_click)
+        reg("emergency_stop", self._emergency_stop)
+        reg("last_insert", self._last_insert)
+        reg("feed", self._feed)
+        reg("inject", self._inject)
+
+    def _settings_get(self, client, params):
+        key = params.get("key")
+        if key not in SETTINGS_READ:
+            raise UiRequestFailed(f"unknown setting {key!r}")
+        return SETTINGS_READ[key]()
+
+    def _settings_set(self, client, params):
+        key, value = params.get("key"), params.get("value")
+        try:
+            if key == "lang":
+                new = config.set_lang(value)
+            elif key == "model":
+                new = config.set_model(value)
+            elif key == "output":
+                new = config.set_output_mode(value)
+            elif key == "enter":
+                if value not in ("on", "off", True, False):
+                    raise ValueError(f"enter takes on or off, not {value!r}")
+                new = config.set_enter_mode(value in ("on", True))
+            elif key == "mic":
+                new = config.set_mic(value)
+            else:
+                raise UiRequestFailed(f"setting {key!r} cannot be set")
+        except ValueError as exc:
+            raise UiRequestFailed(str(exc)) from None
+        self._settings_changed(key, new)
+        return new
+
+    def _settings_cycle(self, client, params):
+        key = params.get("key")
+        cycles = {"lang": config.cycle_lang, "model": config.cycle_model, "output": config.cycle_output,
+                  "enter": config.cycle_enter}
+        if key not in cycles:
+            raise UiRequestFailed(f"setting {key!r} cannot be cycled")
+        new = cycles[key]()
+        self._settings_changed(key, new)
+        return new
+
+    def _settings_changed(self, key, value):
+        log(f"settings: {key} = {value}")
+        self.push_menu()
+
+    def _menu_click(self, client, params):
+        return self.menu_click(params.get("id"))
+
+    def menu_click(self, item_id) -> bool:
+        """A click on a menu item. Only `emergency` and `actions:reload` are handled until the
+        menu module (T13) takes this over."""
+        if item_id == "emergency":
+            self.controller.emergency_stop()
+        elif item_id == "actions:reload":
+            self.hooks.reload()
+        else:
+            raise UiRequestFailed(f"unknown menu item {item_id!r}")
+        return True
+
+    def _overlay_click(self, client, params):
+        target, phase = params.get("target"), params.get("phase")
+        if target not in ("close", "lock", "bg") or phase not in ("down", "up"):
+            raise UiRequestFailed("overlay.click needs target close, lock or bg and phase down or up")
+        focus = params.get("focus")
+        self.controller.overlay_click(target, phase, focus=signature_text(focus) if focus is not None else None)
+        return True
+
+    def _emergency_stop(self, client, params):
+        return {"rescued": self.controller.emergency_stop() is not None}
+
+    def _last_insert(self, client, params):
+        last = self.inserter.last
+        return {"text": last["text"], "mode": last["mode"], "time": last["time"]} if last else {"text": None}
+
+    # ------------------------------------------------------------ test hooks (ARCHITECTURE 9.1)
+
+    def _require_test_hooks(self, method):
+        if not self.options.test_hooks:
+            raise UiRequestFailed(f"{method} needs a daemon started with --test-hooks")
+
+    def _inject(self, client, params):
+        """Replace the insertion backend: `{"inserter": "memory"}` (the in-memory sink, what
+        `last_insert` then reports) or `"real"`."""
+        self._require_test_hooks("inject")
+        kind = params.get("inserter", "memory")
+        if kind not in ("memory", "real"):
+            raise UiRequestFailed("inserter must be memory or real")
+        self.inserter.target = self.memory if kind == "memory" else self.real_inserter
+        log(f"daemon: inserter is now {kind}")
+        return {"inserter": kind}
+
+    async def _feed(self, client, params):
+        """`feed {"wav", "speed", "press_ms", "lang", "provider", "timeout"}`: press the trigger,
+        replay the file through the `file:` recorder, release, and answer with the JSON line of
+        `lwctl feed`. The controller, pipeline and inserter are the daemon's own."""
+        self._require_test_hooks("feed")
+        wav = params.get("wav")
+        if not isinstance(wav, str) or not os.path.isfile(wav):
+            raise UiRequestFailed(f"no such file: {wav}")
+        try:
+            speed = float(params.get("speed", 50.0))
+            timeout = float(params.get("timeout", 180.0))
+            press_ms = None if params.get("press_ms") is None else float(params["press_ms"])
+        except (TypeError, ValueError):
+            raise UiRequestFailed("speed, timeout and press_ms must be numbers") from None
+        lang = params.get("lang")
+        if lang is not None and lang not in config.LANGS:
+            raise UiRequestFailed(f"unsupported language {lang!r}")
+        ctl = self.controller
+        if self._feeding or ctl.phase != IDLE or ctl.inserting:
+            raise UiRequestFailed("busy: a dictation is in progress")
+        override = None
+        if params.get("provider"):
+            try:
+                override = override_backend_factory(params["provider"], types.SimpleNamespace(append=self.notify))
+            except ValueError as exc:
+                raise UiRequestFailed(str(exc)) from None
+
+        self._feeding = True
+        recorders, shown, sounds, notes = [], [], [], []
+        saved = (ctl.recorder_factory, ctl.timings, ctl.pipeline.backend_factory)
+        try:
+            if lang is not None:
+                config.set_lang(lang)
+            ctl.recorder_factory = recording_factory(default_recorder_factory(source=f"file:{wav}", speed=speed),
+                                                     recorders)
+            ctl.timings = dataclasses.replace(ctl.timings, warmup_attempt_secs=FEED_WARMUP_SECS)
+            if override is not None:
+                ctl.pipeline.backend_factory = override
+            ctl.last_insertion = None
+            self._feed_overlay, self._feed_sounds, self._feed_notes = shown, sounds, notes
+            try:
+                job = await drive_dictation(ctl, recorders, timeout=timeout, press_ms=press_ms)
+            except FeedError as exc:
+                if ctl.phase != IDLE:
+                    ctl.emergency_stop()                    # do not leave a recording behind
+                raise UiRequestFailed(str(exc)) from None
+            return feed_result(ctl, job, overlay=shown, sounds=sounds, notifications=notes)
+        finally:
+            ctl.recorder_factory, ctl.timings, ctl.pipeline.backend_factory = saved
+            self._feed_overlay = self._feed_sounds = self._feed_notes = None
+            self._feeding = False
+
+
+# ================================================================ entry point
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="python -m localwhisper", allow_abbrev=False,
+                                     description="local-whisper dictation daemon")
+    parser.add_argument("--test-hooks", action="store_true",
+                        help="enable the feed and inject requests; in-memory insertion, no sounds, no desktop notifications")
+    parser.add_argument("--no-hotkey", action="store_true", help="do not read /dev/input")
+    parser.add_argument("--inserter", choices=("real", "memory"), default=None,
+                        help="insertion backend (default: memory with --test-hooks, else real)")
+    return parser
+
+
+async def run(options):
+    await Daemon(options).serve()
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    options = Options(test_hooks=args.test_hooks, hotkey=not args.no_hotkey, inserter=args.inserter)
+    try:
+        asyncio.run(run(options))
+    except AlreadyRunning as exc:
+        print(f"local-whisper: another daemon is already running (lock {exc})", file=sys.stderr)
+        return EX_TEMPFAIL
+    except OSError as exc:
+        log(f"daemon: cannot start ({exc.__class__.__name__}: {exc})")
+        print(f"local-whisper: cannot start: {exc}", file=sys.stderr)
+        return 1
+    return 0

@@ -1,0 +1,28 @@
+# local-whisper dictation daemon, systemd user unit (ARCHITECTURE section 10).
+#
+# @LINUX_DIR@ is the absolute path of the `linux` directory of the repository; install.sh
+# replaces it when it copies this file to ~/.config/systemd/user/. The unit is not enabled by
+# installing it: `systemctl --user enable --now local-whisper` is a deliberate step.
+#
+# Exit status 75 means another daemon already holds the single-instance lock; it is a clean
+# stop, not a failure, and is not restarted.
+[Unit]
+Description=local-whisper push-to-talk dictation daemon
+Documentation=file://@LINUX_DIR@/README.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m localwhisper
+Environment=PYTHONPATH=@LINUX_DIR@
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=2
+SuccessExitStatus=75
+RestartPreventExitStatus=75
+TimeoutStopSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
