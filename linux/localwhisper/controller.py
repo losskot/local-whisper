@@ -1,0 +1,723 @@
+"""Controller: the recording state machine (SPEC 4.4 to 4.8) and the overlay interaction rules
+(SPEC 10.4). Port of M:2214-2463 (`tryWarmup`, `onRecorderReady`, `startRecording`,
+`stopRecording`), M:1606-1631 (`emergencyStop`), M:2804-2822 (sleep recovery) and of the
+overlay mouse handler M:1120-1197, against the pipeline of `pipeline.py`.
+
+The controller owns exactly the state of SPEC 4.1: `is_warming_up`, `is_recording`,
+`finalization_pending`, `recording_locked`, `overlay_pinned`, the finalize timers, the warm-up
+timer and attempt counter, and the recorder handle. Every UI is a view of it. It runs on the
+event loop thread; every timer is a `loop.call_later` handle stored on the controller, so an
+emergency stop can cancel it. All durations are in `Timings` (defaults from SPEC section 3),
+so the tests shrink them to milliseconds.
+
+Entry points: `press()` and `release()` (the hotkey reader, T9), `start_recording()`,
+`stop_recording(target=None)`, `emergency_stop()`, `toggle_lock()`, `overlay_click()` (the
+UI's `overlay.click` request), `check_wake()` (the sleep detector; `start()` runs it every
+second) and `shutdown()`.
+
+Collaborators are injected, none is looked up globally:
+
+  recorder_factory(out_dir, *, device, on_ready, on_exit) -> recorder
+        the recorder of `recorder.RecorderProcess`: `start()` (coroutine or plain), `interrupt()`,
+        `terminate()`, `supersede()`, `running`, `superseded`. It calls `on_ready(rec)` once when
+        READY arrives and `on_exit(rec)` once after it ended, and neither after `supersede()`.
+        The default builds a `RecorderProcess` (see `default_recorder_factory`).
+  ui    an object with any of the methods of `Ui` below; a missing method is a no-op. It is
+        also what the pipeline raises its overlay events through (via an adapter).
+  focus object with `get()` -> signature or None (`focus.FocusProvider`, T10). The signature is
+        taken as `str(sig)`; `sig.app_id` and `sig.app_name` (or `sig.wm_class`) name the app.
+  play_sound(name, volume=None)   sounds; a failure is logged, never raised (T: "sound: no
+        unguarded getByFile():play()")
+  notify(text)   notifications titled `local-whisper`
+  clipboard(text)   rescue of a queued transcript on an emergency stop
+  insert(text, lang, target)   insertTranscribedText; T8b replaces `insert_transcribed_text`
+        with the real flow (SPEC 8.1) and keeps this hook for the inserter
+  trigger_held()   True while the trigger keys are physically down (the hotkey reader)
+  get_mic()   the pinned PipeWire node name or None (default `config.get_mic`)
+  pipeline_factory(**callbacks) -> PipelineManager   default `PipelineManager`
+  monotonic(), wall()   the clocks of the sleep detector
+"""
+
+import asyncio
+import inspect
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+from . import config
+from .log import log
+from .pipeline import PipelineManager
+from .recorder import RecorderProcess
+
+# Phases reported through `Ui.phase` (SPEC 4.1).
+IDLE, WARMING, RECORDING, FINALIZING, TRANSCRIBING = "idle", "warming", "recording", "finalizing", "transcribing"
+
+MIC_UNAVAILABLE_TEXT = "Микрофон недоступен"        # hard-coded Russian string, kept (SPEC 4.5)
+STOPPED_TEXT = "Stopped"
+STOPPED_RESCUED_TEXT = "Stopped - the earlier dictation is on the clipboard"
+
+
+@dataclass
+class Timings:
+    """Every duration the controller uses; defaults are SPEC section 3."""
+
+    warmup_attempt_secs: float = 1.0        # M:2217: how long one recorder gets to say READY
+    warmup_max_attempts: int = 10           # M:2218
+    warmup_tick_volume: float = 0.15        # M:2250: volume of the Tink before each attempt
+    finalize_delay_secs: float = 0.3        # M:2446: stop to finalization
+    finalize_watchdog_secs: float = 5.0     # M:2453: finalization when the timer above never fires
+    mic_error_linger_secs: float = 2.5      # M:2376: the error text stays this long
+    click_defer_secs: float = 0.01          # M:1155, M:1171: overlay handlers act after this
+    wake_tick_secs: float = 1.0             # SPEC 4.8: sleep detector period
+    wake_gap_secs: float = 3.0              # SPEC 4.8: wall minus monotonic jump that means "slept"
+
+
+class Ui:
+    """The events the controller raises towards the overlay and the menu icon. The real
+    overlay model (T8b) subclasses this; a `ui` object that lacks a method is treated as if it
+    had the no-op below. `set_text` on a hidden overlay is ignored (M:1215), it never shows it.
+
+    phase(name)            idle, warming, recording, finalizing or transcribing; on change only
+    set_text(text)         overlay text (SPEC 10.5)
+    show_overlay()         a fresh overlay: pinned and locked are cleared (M:1193)
+    hide_overlay()         remove the overlay (the controller has already applied the
+                           pinned and recording guards of `hideOverlay`, M:1202)
+    recording_started()    startRecordingIndicator (SPEC 10.3): clock, dot, bars from zero
+    recording_stopped()    stopRecordingIndicator: freezes the elapsed time, hides dot, timer, pin
+    lock_changed(locked)   the pin image flips (recordingLocked)
+    pinned_changed(pinned) the background colour flips (overlayPinned)
+    progress_changed()     submitted or transcribed seconds moved (from the pipeline)
+    progress_full()        both bars to the full scale (from the pipeline)
+    hide_progress_bar()    the three bars to alpha 0 (from the pipeline)
+    """
+
+    def phase(self, name): ...
+    def set_text(self, text): ...
+    def show_overlay(self): ...
+    def hide_overlay(self): ...
+    def recording_started(self): ...
+    def recording_stopped(self): ...
+    def lock_changed(self, locked): ...
+    def pinned_changed(self, pinned): ...
+    def progress_changed(self): ...
+    def progress_full(self): ...
+    def hide_progress_bar(self): ...
+
+
+def default_recorder_factory(source=None, speed=None, env=None):
+    """A factory of `RecorderProcess` for the real daemon (`source` None means the live
+    microphone) and for the WAV-feed harness (`source` `file:WAV`, `speed` N)."""
+    def make(out_dir, *, device=None, on_ready=None, on_exit=None):
+        return RecorderProcess(out_dir, device=device, source=source, speed=speed, env=env,
+                               on_ready=on_ready, on_exit=on_exit)
+    return make
+
+
+class _PipelineUi:
+    """What the pipeline calls (`PipelineManager.ui`), routed through the controller so the
+    soft-hide guards apply and the phase follows."""
+
+    def __init__(self, controller):
+        self._c = controller
+
+    def set_text(self, text):
+        self._c.set_overlay_text(text)         # no phase change: `finalize` raises it once the job is marked
+
+    def hide_overlay(self):
+        self._c.hide_overlay()
+        self._c.sync_phase()
+
+    def hide_progress_bar(self):
+        self._c._ui("hide_progress_bar")
+        self._c.sync_phase()
+
+    def progress_changed(self):
+        self._c._ui("progress_changed")
+
+    def progress_full(self):
+        self._c._ui("progress_full")
+        self._c.sync_phase()
+
+
+class Controller:
+    def __init__(self, *, recorder_factory=None, ui=None, focus=None, play_sound=None, notify=None,
+                 clipboard=None, insert=None, trigger_held=None, get_mic=None, timings=None,
+                 pipeline_factory=None, monotonic=time.monotonic, wall=time.time):
+        self.timings = timings or Timings()
+        self.recorder_factory = recorder_factory or default_recorder_factory()
+        self.ui = ui if ui is not None else Ui()
+        self.focus = focus
+        self._play_sound = play_sound
+        self._notify_fn = notify
+        self._clipboard_fn = clipboard
+        self._insert_fn = insert
+        self._trigger_held = trigger_held or (lambda: False)
+        self._get_mic = get_mic or config.get_mic
+        self._mono = monotonic
+        self._wall = wall
+
+        # SPEC 4.1 state
+        self.is_warming_up = False
+        self.is_recording = False
+        self.finalization_pending = False
+        self.recording_locked = False
+        self.overlay_pinned = False
+        self.warmup_attempt = 0
+        self.recorder = None                    # recorderTask: kept while the process still flushes
+        self.captured_app_name = None           # captureActiveApp (M:751)
+        self.captured_app_id = None
+
+        # timers (handles of loop.call_later)
+        self._finalize_timer = None
+        self._finalize_watchdog = None
+        self._warmup_timer = None
+        self._error_hide_timer = None
+        self._tick_handle = None
+        self._tasks = set()
+
+        # overlay mouse state (M:1128): the target taken at mouse-down, and "stop on mouse-up"
+        self._click_target = None
+        self._stop_on_up = False
+
+        self._last_mono = self._mono()
+        self._last_wall = self._wall()
+        self._phase = IDLE
+
+        factory = pipeline_factory or PipelineManager
+        self.pipeline = factory(insert=self.insert_transcribed_text, busy=self.busy,
+                                recording=lambda: self.is_recording, ui=_PipelineUi(self),
+                                clipboard=self._to_clipboard, notify=self.notify)
+
+    # ================================================================ small helpers
+
+    def _ui(self, name, *args):
+        method = getattr(self.ui, name, None)
+        if method is None:
+            return
+        try:
+            method(*args)
+        except Exception as exc:                # a broken overlay must not stop a dictation
+            log(f"controller: ui.{name} failed ({exc.__class__.__name__}: {exc})")
+
+    def _sound(self, name, volume=None):
+        if self._play_sound is None:
+            return
+        try:
+            if volume is None:
+                self._play_sound(name)
+            else:
+                self._play_sound(name, volume)
+        except Exception as exc:
+            log(f"sound: {name} failed ({exc.__class__.__name__}: {exc})")
+
+    def notify(self, text):
+        if self._notify_fn is None:
+            return
+        try:
+            self._notify_fn(text)
+        except Exception as exc:
+            log(f"notify: failed ({exc.__class__.__name__}: {exc})")
+
+    def _to_clipboard(self, text):
+        if self._clipboard_fn is not None:
+            self._clipboard_fn(text)
+
+    @staticmethod
+    def _later(delay, fn, *args):
+        return asyncio.get_running_loop().call_later(delay, fn, *args)
+
+    @staticmethod
+    def _cancel(handle):
+        if handle is not None:
+            handle.cancel()
+        return None
+
+    def _spawn_task(self, coro):
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def busy(self) -> bool:
+        """The recorder side is active, so a finished dictation must not be inserted now
+        (pipeInsertIsSafe, M:1822-1828: the trigger being held counts, the insertion posts
+        keystrokes into the combo)."""
+        return bool(self.is_recording or self.is_warming_up or self.finalization_pending or self._trigger_held())
+
+    def trigger_held(self) -> bool:
+        return bool(self._trigger_held())
+
+    # ================================================================ phase and state
+
+    def _transcribing(self):
+        return [j for j in self.pipeline.live.values() if not j.abandoned and (j.finalizing or j.next_seg > 1)]
+
+    @property
+    def phase(self) -> str:
+        if self.is_warming_up:
+            return WARMING
+        if self.is_recording:
+            return RECORDING
+        if self.finalization_pending:
+            return FINALIZING
+        if self._transcribing():
+            return TRANSCRIBING
+        return IDLE
+
+    def sync_phase(self):
+        """Raise `ui.phase` when the derived phase changed (it also drives the menu icon)."""
+        phase = self.phase
+        if phase != self._phase:
+            self._phase = phase
+            self._ui("phase", phase)
+
+    def state(self) -> dict:
+        """The `state` event of the UI protocol (ARCHITECTURE 5); `jobs` counts the dictations
+        that have audio in flight."""
+        return {"recording": self.is_recording, "warming": self.is_warming_up, "locked": self.recording_locked,
+                "jobs": len(self._transcribing()), "phase": self.phase}
+
+    # ================================================================ overlay helpers
+
+    def set_overlay_text(self, text):
+        self._ui("set_text", text)
+
+    def show_overlay(self):
+        """showOverlay (M:1193): a fresh overlay, neither pinned nor locked."""
+        self.overlay_pinned = False
+        self.recording_locked = False
+        self._ui("show_overlay")
+
+    def hide_overlay(self):
+        """hideOverlay (M:1202): a pinned overlay stays, and nothing is torn down mid-dictation
+        (a previous dictation's deferred hide would kill the live overlay)."""
+        if self.overlay_pinned or self.is_recording:
+            return
+        self._ui("hide_overlay")
+
+    def force_hide_overlay(self):
+        """forceHideOverlay (M:1210): unconditional."""
+        self.overlay_pinned = False
+        self._ui("hide_overlay")
+
+    # ================================================================ focus
+
+    def focus_target(self) -> Optional[str]:
+        """focusTargetId (SPEC 8.3): the signature of what is focused now, None when unknown
+        (the check is then skipped). `focus.get()` is called synchronously."""
+        return self._signature_text(self._focus_now())
+
+    def _focus_now(self):
+        if self.focus is None:
+            return None
+        try:
+            return self.focus.get()
+        except Exception as exc:
+            log(f"focus: lookup failed ({exc.__class__.__name__}: {exc})")
+            return None
+
+    @staticmethod
+    def _signature_text(sig) -> Optional[str]:
+        if sig is None:
+            return None
+        return sig if isinstance(sig, str) else str(sig)
+
+    def capture_active_app(self):
+        """captureActiveApp (M:751): the app focused at the start of the warm-up attempt."""
+        sig = self._focus_now()
+        app_id = name = None
+        if sig is not None:
+            app_id = getattr(sig, "app_id", None)
+            name = getattr(sig, "app_name", None) or getattr(sig, "wm_class", None)
+        self.captured_app_id = app_id
+        self.captured_app_name = name or app_id
+
+    # ================================================================ hotkey entry points (M:2759-2777)
+
+    def press(self):
+        """The trigger went down. A no-op while recording or warming up."""
+        try:
+            if not self.is_recording:
+                self.start_recording()
+        except Exception as exc:
+            log(f"controller: press failed ({exc.__class__.__name__}: {exc})")
+
+    def release(self):
+        """The trigger is no longer fully held. Ignored while the dictation is locked: the pin,
+        the X or an emergency stop ends it (a later unlock with the trigger up stops on mouse-up)."""
+        try:
+            if (self.is_recording or self.is_warming_up) and not self.recording_locked:
+                self.stop_recording()
+        except Exception as exc:
+            log(f"controller: release failed ({exc.__class__.__name__}: {exc})")
+
+    # ================================================================ startRecording (M:2381-2404)
+
+    def start_recording(self):
+        if self.is_recording or self.is_warming_up:
+            return
+        self._error_hide_timer = self._cancel(self._error_hide_timer)   # a stale "hide the error" would kill this overlay
+        if self.finalization_pending:
+            # A fast re-press inside the 0.3 s window, or a timer lost over sleep. Flush the old
+            # job and fall through: returning here would swallow the key press.
+            self.finalization_pending = False
+            self._cancel_finalize_timers()
+            log("recovery: flushing pending finalization, then starting the new recording")
+            self._do_final()
+        self.pipeline.start_job()
+        self.is_warming_up = True
+        self.warmup_attempt = 0
+        log("warmup: probing audio device...")
+        self.show_overlay()
+        self.set_overlay_text("...")
+        self.sync_phase()
+        self._try_warmup()
+
+    # ================================================================ tryWarmup (M:2257-2379)
+
+    def _try_warmup(self):
+        if not self.is_warming_up:
+            return
+        self.warmup_attempt += 1
+        attempt, limit = self.warmup_attempt, self.timings.warmup_max_attempts
+        log(f"warmup: attempt {attempt}/{limit}")
+        self._sound("Tink", self.timings.warmup_tick_volume)
+        self.set_overlay_text(f"... {attempt}/{limit}")
+
+        # A recorder of the previous dictation can still be flushing (stop only sent SIGINT).
+        # It writes into its own generation's directory, but it still holds the microphone.
+        old = self.recorder
+        if old is not None and old.running:
+            log("warmup: terminating a still-running recorder from the previous dictation")
+            old.supersede()
+            old.terminate()
+        self.recorder = None
+
+        job = self.pipeline.current
+        job_dir = self.pipeline.begin_attempt(job, attempt)     # g<gen>_attempt<N> from attempt 2; cursors back to 1
+        self.capture_active_app()
+        log(f"recording: app={self.captured_app_name} ({self.captured_app_id})")
+
+        rec = self.recorder_factory(job_dir, device=self._pinned_mic(), on_ready=self._on_recorder_ready,
+                                    on_exit=self._on_recorder_exit)
+        self.recorder = rec
+        self._spawn_task(self._start_recorder(rec))
+        self._warmup_timer = self._later(self.timings.warmup_attempt_secs, self._warmup_timeout)
+
+    def _pinned_mic(self):
+        try:
+            return self._get_mic() or None
+        except Exception as exc:
+            log(f"warmup: mic lookup failed ({exc.__class__.__name__}: {exc})")
+            return None
+
+    async def _start_recorder(self, rec):
+        try:
+            started = rec.start()
+            if inspect.isawaitable(started):
+                await started
+        except Exception as exc:
+            log(f"recording: ERROR - could not start the recorder ({exc.__class__.__name__}: {exc})")
+            return
+        # Superseded while the process was still being created: terminate() found nothing to
+        # signal then, so the process that has just appeared must not live on holding the mic.
+        if getattr(rec, "superseded", False):
+            rec.terminate()
+
+    def _warmup_timeout(self):
+        self._warmup_timer = None
+        if not self.is_warming_up:
+            return
+        # Superseded even when it is not running: a process that is still being created must
+        # be terminated when it appears (`_start_recorder`), not left holding the microphone.
+        rec = self.recorder
+        if rec is not None:
+            rec.supersede()
+            rec.terminate()
+        self.recorder = None
+        if self.warmup_attempt < self.timings.warmup_max_attempts:
+            log("warmup: no response, retrying...")
+            self._try_warmup()
+            return
+        # Every attempt failed: say so and do NOT record.
+        self.is_warming_up = False
+        self.warmup_attempt = 0
+        log(f"warmup: FAILED after {self.timings.warmup_max_attempts} attempts - audio device unresponsive")
+        self.set_overlay_text(MIC_UNAVAILABLE_TEXT)
+        self._sound("Basso")
+        self._error_hide_timer = self._later(self.timings.mic_error_linger_secs, self._hide_error)
+        self.sync_phase()
+
+    def _hide_error(self):
+        self._error_hide_timer = None
+        self.hide_overlay()
+
+    def _cancel_warmup(self):
+        """cancelWarmup (M:2240): the timer stops and the recorder is terminated; its late
+        READY, output and exit belong to nothing now."""
+        self._warmup_timer = self._cancel(self._warmup_timer)
+        rec, self.recorder = self.recorder, None
+        if rec is not None:
+            rec.supersede()
+            rec.terminate()
+
+    # ================================================================ onRecorderReady (M:2221-2238)
+
+    def _on_recorder_ready(self, rec):
+        if rec is not self.recorder or not self.is_warming_up:
+            return                               # superseded, or the key was released already
+        log(f"warmup: device ready on attempt {self.warmup_attempt}")
+        self.is_warming_up = False
+        self.warmup_attempt = 0
+        self.is_recording = True
+        self._warmup_timer = self._cancel(self._warmup_timer)
+        log("recording: start (audio flowing)")
+        self.set_overlay_text("")
+        self._ui("recording_started")
+        self._sound("Pop")
+        self.pipeline.start_streaming()          # also zeroes the progress counters (M:1542)
+        self.sync_phase()
+
+    def _on_recorder_exit(self, rec):
+        if self.recorder is rec:                 # a slow exit of a predecessor must not clear this handle
+            self.recorder = None
+
+    # ================================================================ stopRecording (M:2408-2463)
+
+    def stop_recording(self, target=None):
+        """`target` overrides where the text belongs, for a stop that did not come from the
+        keyboard (the overlay's pin) and so cannot trust what is focused now."""
+        was_locked = self.recording_locked
+        self.recording_locked = False
+        if was_locked:
+            self._ui("lock_changed", False)
+        if self.is_warming_up:
+            self.is_warming_up = False
+            self.warmup_attempt = 0
+            self._cancel_warmup()
+            log("warmup: cancelled (key released before device ready)")
+            self.hide_overlay()
+            # Nothing is held any more, so a transcript queued while this recording was starting
+            # goes in now instead of waiting for a dictation that may never come.
+            self.pipeline.flush_pending()
+            self.sync_phase()
+            return
+        if not self.is_recording:
+            return
+        self.is_recording = False
+        log("recording: stop")
+
+        # Pin down where this dictation is meant to go while the user is still there; it is
+        # re-checked just before the insertion.
+        job = self.pipeline.current
+        pinned = target if target is not None else self.focus_target()
+        if job is not None:
+            job.target = pinned
+        log(f"insert: target at release: {pinned}")
+
+        self._ui("recording_stopped")
+        rec = self.recorder
+        if rec is not None and rec.running:
+            rec.interrupt()                      # SIGINT: it flushes its last partial chunk and exits 0
+        # The handle stays: the process is still flushing, and the next warm-up uses it to find
+        # and kill a slow predecessor. `_on_recorder_exit` clears it.
+
+        self.finalization_pending = True
+        self._finalize_timer = self._later(self.timings.finalize_delay_secs, self._finalize_timer_fired)
+        self._finalize_watchdog = self._later(self.timings.finalize_watchdog_secs, self._finalize_watchdog_fired)
+        self._sound("Tink")
+        self.sync_phase()
+
+    def _finalize_timer_fired(self):
+        self._finalize_timer = None
+        if not self.finalization_pending:
+            return
+        self.finalization_pending = False
+        self._finalize_watchdog = self._cancel(self._finalize_watchdog)
+        self._do_final()
+
+    def _finalize_watchdog_fired(self):
+        self._finalize_watchdog = None
+        if not self.finalization_pending:
+            return
+        self.finalization_pending = False
+        self._finalize_timer = self._cancel(self._finalize_timer)
+        log("recovery: finalization timer delayed, starting directly")
+        self._do_final()
+
+    def _cancel_finalize_timers(self):
+        self._finalize_timer = self._cancel(self._finalize_timer)
+        self._finalize_watchdog = self._cancel(self._finalize_watchdog)
+
+    def _do_final(self):
+        """doFinalTranscription on the current job. An error here is logged: it must neither
+        swallow the key press that flushed it nor leave the overlay on `...`."""
+        try:
+            self.pipeline.finalize()
+        except Exception as exc:
+            log(f"final: ERROR ({exc.__class__.__name__}: {exc})")
+        self.sync_phase()
+
+    # ================================================================ emergency stop (M:1606-1631)
+
+    def emergency_stop(self) -> Optional[str]:
+        """Menu item, the overlay X, or the lock logic. Returns the rescued transcript (copied
+        to the clipboard by the pipeline) or None."""
+        log("emergency stop")
+        self.is_recording = False
+        self.recording_locked = False
+        self._stop_on_up = False
+        self.finalization_pending = False
+        # Cancel the pending finalization: otherwise the timer armed by stop_recording() still
+        # fires and pastes the transcript into whatever is focused after the stop.
+        self._cancel_finalize_timers()
+        # Port fix (SPEC 4.7): X or the menu during warm-up stops it too, instead of letting
+        # the retries go on.
+        self._error_hide_timer = self._cancel(self._error_hide_timer)
+        was_warming = self.is_warming_up
+        self.is_warming_up = False
+        self.warmup_attempt = 0
+        self._ui("recording_stopped")
+        if was_warming:
+            self._cancel_warmup()
+        elif self.recorder is not None and self.recorder.running:
+            # terminate, not interrupt: the transcription is abandoned and the recorded audio
+            # stays archived. The handle stays for the exit callback, so a re-press can still
+            # detect a slow exit.
+            self.recorder.terminate()
+        # Every live job is abandoned, one a newer recording detached included; a transcript
+        # that already finished is rescued to the clipboard rather than dropped.
+        rescued = self.pipeline.reset()
+        self.force_hide_overlay()
+        self.sync_phase()
+        self.pipeline.cancel_inflight()          # killall whisper-cli
+        self.notify(STOPPED_RESCUED_TEXT if rescued else STOPPED_TEXT)
+        return rescued
+
+    # ================================================================ overlay interaction (SPEC 10.4)
+
+    def toggle_lock(self) -> bool:
+        """The pin: only while warming up or recording. Returns the new lock state."""
+        if not (self.is_recording or self.is_warming_up):
+            return self.recording_locked
+        self.recording_locked = not self.recording_locked
+        self._ui("lock_changed", self.recording_locked)
+        log("overlay: dictation locked (hands-free)" if self.recording_locked else "overlay: dictation unlocked")
+        return self.recording_locked
+
+    def set_pinned(self, pinned):
+        self.overlay_pinned = bool(pinned)
+        self._ui("pinned_changed", self.overlay_pinned)
+
+    def overlay_click(self, target, phase, focus=None):
+        """`overlay.click` of the UI protocol: `target` is close, lock or bg, `phase` is down or
+        up. `focus` is what the client saw focused at mouse-down (what `focus.get()` returns);
+        None asks the provider now. A mouse-down records the destination first, while the
+        window under the pointer is still the user's. Handing the focus back after the click is
+        the client's job (the overlay is non-activating)."""
+        if phase == "down":
+            self._click_target = self._signature_text(focus) if focus is not None else self.focus_target()
+        if target == "close":
+            if phase == "down":
+                self._close_down()
+            return
+        if target == "lock":
+            if phase == "up":
+                if self._stop_on_up:
+                    self._stop_on_up = False
+                    self._later(self.timings.click_defer_secs, self._stop_from_click, self._click_target)
+                return
+            if self.is_recording or self.is_warming_up:
+                locked = self.toggle_lock()
+                # Unlocking is the release, unless the trigger is still held: then its
+                # release ends the dictation as usual.
+                self._stop_on_up = not locked and not self.trigger_held()
+            return
+        if target == "bg" and phase == "up":
+            self.set_pinned(not self.overlay_pinned)
+            if self.overlay_pinned:
+                log("overlay pinned")
+            else:
+                log("overlay unpinned")
+                if not self.is_recording:
+                    self.hide_overlay()
+
+    def _close_down(self):
+        log("overlay: X close")
+        self._ui("hide_overlay")                 # at once; the rest is deferred, as on the Mac
+        self._later(self.timings.click_defer_secs, self._close_deferred)
+
+    def _close_deferred(self):
+        self.overlay_pinned = False
+        if self.is_recording or self.is_warming_up:
+            self.emergency_stop()
+
+    def _stop_from_click(self, target):
+        try:
+            self.stop_recording(target)
+        except Exception as exc:
+            log(f"controller: stop from the pin failed ({exc.__class__.__name__}: {exc})")
+
+    # ================================================================ sleep recovery (SPEC 4.8)
+
+    def start(self):
+        """Start the sleep detector (needs the running loop)."""
+        self._last_mono = self._mono()
+        self._last_wall = self._wall()
+        self._tick_handle = self._cancel(self._tick_handle)
+        self._tick_handle = self._later(self.timings.wake_tick_secs, self._tick)
+
+    def _tick(self):
+        self._tick_handle = None
+        try:
+            self.check_wake()
+            self.sync_phase()
+        except Exception as exc:
+            log(f"system: wake check failed ({exc.__class__.__name__}: {exc})")
+        self._tick_handle = self._later(self.timings.wake_tick_secs, self._tick)
+
+    def check_wake(self) -> bool:
+        """The monotonic clock stops during suspend and the wall clock does not, so a wall
+        advance beyond the monotonic one by more than `wake_gap_secs` means the machine slept
+        (a loop stall moves both alike). Returns True when it handled a wake."""
+        mono, wall = self._mono(), self._wall()
+        gap = (wall - self._last_wall) - (mono - self._last_mono)
+        self._last_mono, self._last_wall = mono, wall
+        if gap <= self.timings.wake_gap_secs:
+            return False
+        self.on_wake()
+        return True
+
+    def on_wake(self):
+        log("system: woke from sleep")
+        if self.finalization_pending:
+            self.finalization_pending = False
+            self._cancel_finalize_timers()
+            log("system: finalization timer was lost across sleep, resuming now")
+            self._do_final()
+        elif self.is_recording:
+            log("system: recording was still active across sleep, forcing stop")
+            self.stop_recording()
+
+    # ================================================================ insertion (T8b)
+
+    def insert_transcribed_text(self, text, lang, target):
+        """insertTranscribedText (SPEC 8.1): called by the pipeline with a finished dictation.
+        T8a hands it to the injected `insert`; T8b implements post-processing, the focus
+        re-check, hooks and the insertion flow here."""
+        if self._insert_fn is not None:
+            self._insert_fn(text, lang, target)
+
+    # ================================================================ shutdown (SPEC 13.2)
+
+    def shutdown(self):
+        """Stop timers, terminate the recorder and cancel running segments (a local whisper-cli
+        dies with its task). Recorded audio is already on disk."""
+        self._cancel_finalize_timers()
+        self._warmup_timer = self._cancel(self._warmup_timer)
+        self._error_hide_timer = self._cancel(self._error_hide_timer)
+        self._tick_handle = self._cancel(self._tick_handle)
+        if self.recorder is not None:
+            self.recorder.supersede()
+            self.recorder.terminate()
+        self.pipeline.cancel_inflight()
