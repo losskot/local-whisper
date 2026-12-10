@@ -308,6 +308,54 @@ def ensure_api_json() -> bool:
     return True
 
 
+# ------------------------------------------------------------------- azure.json
+
+# SPEC 6.3 (readAzureConfig, M:678-692). Lua %w is ASCII alphanumeric in the C locale, so the
+# classes are spelled out: \w and str.isalnum would also accept Cyrillic and other digits.
+_AZURE_ENDPOINT = re.compile(r"https://[A-Za-z0-9.\-]+\.(?:openai|cognitiveservices)\.azure\.com/?\Z")
+_AZURE_DEPLOYMENT = re.compile(r"[A-Za-z0-9._\-]+\Z")
+_AZURE_KEY = re.compile(r"[A-Za-z0-9_\-]+\Z")
+
+
+class AzureConfig(dict):
+    """A validated azure.json: {endpoint, deployment, apiKey}. A plain dict whose repr hides
+    the key, so a log line or traceback that shows the object cannot leak it."""
+
+    def __repr__(self):
+        shown = {k: ("***" if k == "apiKey" else v) for k, v in self.items()}
+        return f"AzureConfig({shown!r})"
+
+
+def _azure_config_valid(cfg) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    endpoint, deployment, key = cfg.get("endpoint"), cfg.get("deployment"), cfg.get("apiKey")
+    return (isinstance(endpoint, str) and _AZURE_ENDPOINT.fullmatch(endpoint) is not None
+            and isinstance(deployment, str) and _AZURE_DEPLOYMENT.fullmatch(deployment) is not None
+            and isinstance(key, str) and _AZURE_KEY.fullmatch(key) is not None)
+
+
+def read_azure_config():
+    """The validated Azure settings, or None when Azure is not configured (SPEC 6.3).
+
+    A missing azure.json is silent. An unreadable or invalid one logs
+    `azure: invalid azure.json - skipping cloud fallback` and also counts as not configured.
+    The log line never carries a value from the file. Trailing slashes are stripped from the
+    endpoint. Read fresh on every call; the pipeline snapshots the result per dictation."""
+    try:
+        with open(setting_path("azure.json"), encoding="utf-8") as f:
+            raw = f.read()
+        cfg = json.loads(raw)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):    # unreadable, not UTF-8 (a ValueError), not JSON
+        cfg = None
+    if not _azure_config_valid(cfg):
+        log("azure: invalid azure.json - skipping cloud fallback")
+        return None
+    return AzureConfig(endpoint=cfg["endpoint"].rstrip("/"), deployment=cfg["deployment"], apiKey=cfg["apiKey"])
+
+
 # ------------------------------------------------------------------- writes
 
 def set_lang(value) -> str:
