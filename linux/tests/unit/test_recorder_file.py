@@ -255,16 +255,36 @@ def test_a_second_signal_does_not_abort_the_flush(tmp_path):
     assert not list(out.glob("*.part"))
 
 
+def wait_for_handlers(proc, timeout=15):
+    """Block until the recorder has installed its signal handlers (`StopFlag.install`). SIGTERM and SIGHUP are caught
+    only by it (Python itself catches SIGINT from the start), so their bits in `SigCgt` say it has run."""
+    wanted = (1 << (signal.SIGTERM - 1)) | (1 << (signal.SIGHUP - 1))
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with open("/proc/%d/status" % proc._proc.pid) as f:
+            caught = int(next(line for line in f if line.startswith("SigCgt:")).split()[1], 16)
+        if caught & wanted == wanted:
+            return
+        time.sleep(0.005)
+    raise AssertionError("the recorder never installed its signal handlers")
+
+
 def test_a_signal_before_any_audio_exits_cleanly(tmp_path):
+    # The signal must land after the handlers exist and before the first audio. A fixed sleep cannot promise that:
+    # on a loaded machine the interpreter is still starting after 20 ms, and when the parent ignores SIGINT (any
+    # shell background job does) the child inherits that, so a SIGINT sent before StopFlag.install() is lost and the
+    # recorder never stops (measured: 10 of 10 runs hang at 20 ms; the default disposition gives -SIGINT or exit 1).
+    # The first block of a 0.05x replay arrives after 1.3 s, so there is a wide window once the handlers are known.
+    out = tmp_path / "rec"
     wav = tmp_path / "long.wav"
     pattern_wav(wav, 20)
-    proc = spawn(tmp_path / "rec", "--source", "file:" + str(wav), "--speed", "0.5")
-    time.sleep(0.02)    # the interpreter may not even have installed its handler yet
+    proc = spawn(out, "--source", "file:" + str(wav), "--speed", "0.05")
+    wait_for_handlers(proc)
     proc.send_signal(signal.SIGINT)
     lines, err = proc.finish()
-    assert proc.returncode in (0, -signal.SIGINT), err
-    if proc.returncode == 0:
-        assert lines[-1].startswith("CAPTURED ")
+    assert proc.returncode == 0, err
+    assert lines == ["CAPTURED 0.000"]
+    assert not list(out.glob("chunk_*"))
 
 
 def test_existing_chunks_are_never_replaced(tmp_path):
