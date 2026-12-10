@@ -63,8 +63,6 @@ def test_malformed_and_hostile_requests_never_reach_the_loop_exception_handler(r
     run(body(), timeout=60)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="AUDIT BUG-4 (uiserver.py:331): json.loads raises RecursionError, which `except ValueError` does not catch")
 def test_a_deeply_nested_json_line_is_survivable(run):
     """json.loads raises RecursionError (not ValueError) on this: it must not escape the reader loop."""
     async def body():

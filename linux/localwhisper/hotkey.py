@@ -10,7 +10,8 @@ Three parts, from the pure to the physical:
   EvdevReader   the device side: discovery by keyboard capabilities, `loop.add_reader` on every
                 device, a 5 s rescan for hot-plug, and a 0.1 s `active_keys()` poll while the
                 dictation is warming up or recording. It calls `on_press`, `on_release` and
-                `on_cancel`, which the daemon wires to `Controller.press` and `Controller.release`.
+                `on_cancel`, which the daemon wires to `Controller.press`, `Controller.release`
+                and `Controller.chord_cancel`.
 
 Reading only. The module never takes an exclusive grab of a device, never creates an input
 device, and never writes a key. Whether another program (VocaLinux) holds an exclusive grab on the
@@ -401,7 +402,13 @@ class EvdevReader:
 
     @classmethod
     def for_controller(cls, controller, tracker: HoldTracker, **kw) -> "EvdevReader":
-        """Reader wired to `Controller.press` and `Controller.release`."""
+        """Reader wired to `Controller.press`, `Controller.release` and `Controller.chord_cancel`.
+
+        A chord-guard cancel is not a release (SPEC 4.2): the Mac has no chord guard, and on Linux
+        the default trigger is a lone modifier, so a quick Right Ctrl + C shortcut is a cancel.
+        `chord_cancel` drops the dictation silently, with no sounds, transcription or insertion;
+        a release of the trigger still takes the normal stop path."""
+        kw.setdefault("on_cancel", controller.chord_cancel)
         return cls(tracker, controller.press, controller.release,
                    is_active=lambda: bool(controller.is_warming_up or controller.is_recording), **kw)
 

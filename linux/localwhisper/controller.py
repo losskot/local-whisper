@@ -229,6 +229,9 @@ class _PipelineUi:
         self._c._ui("progress_full")
         self._c.sync_phase()
 
+    def show_error(self, text):
+        self._c.show_error(text)
+
 
 class Controller:
     def __init__(self, *, recorder_factory=None, ui=None, focus=None, play_sound=None, notify=None,
@@ -415,6 +418,15 @@ class Controller:
         self._linger_timer = self._cancel(self._linger_timer)
         self._ui("hide_overlay")
 
+    def show_error(self, text):
+        """An error text on the overlay that goes away by itself after 2.5 s (SPEC 10.5, the
+        same timer as the unavailable-microphone text). A new recording cancels the hide."""
+        self._error_hide_timer = self._cancel(self._error_hide_timer)
+        self._linger_timer = self._cancel(self._linger_timer)
+        self.set_overlay_text(text)
+        self._error_hide_timer = self._later(self.timings.mic_error_linger_secs, self._hide_error)
+        self.sync_phase()
+
     # ================================================================ focus
 
     def focus_target(self) -> Optional[str]:
@@ -471,6 +483,41 @@ class Controller:
                 self.stop_recording()
         except Exception as exc:
             log(f"controller: release failed ({exc.__class__.__name__}: {exc})")
+
+    def chord_cancel(self):
+        """The hold tracker saw another key go down right after the trigger: the trigger is part
+        of a shortcut (Right Ctrl + C), not a dictation (SPEC 4.2 chord guard).
+
+        Deviation from the Mac, which has no chord guard (SPEC 4.2): this is not a release. While
+        warming up it takes the path of a key released before the device was ready. While
+        recording it is just as silent: the recorder is terminated, the job is dropped without
+        a transcription or an insertion, no sound plays and the overlay goes away. The audio
+        that was already written stays in the archive, as for every other stop. The controller
+        is idle afterwards and the next press starts a normal dictation. Ignored while the
+        dictation is locked, as a release is."""
+        try:
+            if self.recording_locked:
+                return
+            if self.is_warming_up:
+                self.stop_recording()
+            elif self.is_recording:
+                self._discard_recording()
+        except Exception as exc:
+            log(f"controller: chord cancel failed ({exc.__class__.__name__}: {exc})")
+
+    def _discard_recording(self):
+        self.is_recording = False
+        log("recording: cancelled (another key went down right after the trigger) - audio not transcribed")
+        self._ui("recording_stopped")
+        rec = self.recorder
+        if rec is not None and rec.running:
+            # terminate, not interrupt, as in an emergency stop: nothing wants the last partial
+            # chunk. The handle stays, so the next warm-up can still find a slow exit.
+            rec.terminate()
+        self.pipeline.discard(self.pipeline.current)
+        self.hide_overlay()
+        self.pipeline.flush_pending()            # as the warm-up cancel does
+        self.sync_phase()
 
     # ================================================================ startRecording (M:2381-2404)
 
@@ -860,19 +907,27 @@ class Controller:
             log(f"final: ERROR in the insertion ({exc.__class__.__name__}: {exc})")
             self.hide_overlay()
 
+    def _focus_moved(self, target) -> bool:
+        """True when what is focused now differs from `target` (SPEC 8.3); a missing signature
+        on either side skips the check. Logs the two signatures when it moved."""
+        if target is None:
+            return False
+        now = self.focus_target()
+        if now is None or now == target:
+            return False
+        log("insert: focus moved since the key was released -- clipboard only\n"
+            f"  target: {target}\n  now:    {now}")
+        return True
+
     async def finish_insertion(self, text, lang, target):
         """finishInsertion (M:1652-1717). `target` is the focus signature taken when the key
         was released; when what is focused now differs, nothing is typed and the text goes to
         the clipboard (`misdirected`, two chimes, a longer overlay). An empty string as target
         matches no focus: it marks a batch of dictations aimed at different places."""
         mode, misdirected = config.get_output_mode(), False
-        if target is not None and mode != "copy":
-            now = self.focus_target()
-            if now is not None and now != target:
-                misdirected = True
-                mode = "copy"
-                log("insert: focus moved since the key was released -- clipboard only\n"
-                    f"  target: {target}\n  now:    {now}")
+        if mode != "copy" and self._focus_moved(target):
+            misdirected = True
+            mode = "copy"
 
         ctx = self._make_ctx(normalize_text(text), lang or config.get_lang(), mode)
         await self._run_hook("run_before", ctx)
@@ -884,6 +939,11 @@ class Controller:
             return
 
         if ctx.insert:
+            # SPEC 8.3: re-checked immediately before the insertion. The hooks above can take a
+            # while (a shell command may run for 30 s), and the user may have moved on meanwhile.
+            if ctx.output_mode != "copy" and self._focus_moved(target):
+                misdirected = True
+                ctx.output_mode = "copy"
             ctx.inserted = await self._insert_at_cursor(final_text, ctx.output_mode)
             if config.get_enter_mode() and ctx.output_mode != "copy":
                 self._later_tracked(self.timings.enter_delay_secs, self._press_enter)

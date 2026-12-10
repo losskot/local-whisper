@@ -26,7 +26,7 @@ import os
 import re
 import shutil
 import signal
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -53,9 +53,13 @@ _MODEL_NAME = re.compile(r"[A-Za-z0-9._-]+\Z")
 
 @dataclass(frozen=True)
 class Result:
-    """text as the server returned it; lang is an ISO code or None when it said nothing."""
+    """text as the server returned it; lang is an ISO code or None when it said nothing.
+    `error` is set only by `Backend.transcribe`, on the empty Result of a segment that every
+    provider of the chain failed for (the message of the last failure, `provider_error_message`):
+    the empty text is then a failure, not silence. It is left out of comparisons."""
     text: str
     lang: Optional[str] = None
+    error: Optional[str] = field(default=None, compare=False)
 
 
 class Provider:
@@ -690,7 +694,8 @@ class Backend:
 
         Returns Result(text, lang) with whitespace normalised (M:2098); `lang` is `lang` itself
         when it is not `auto`, else the language the stage detected (None when it said nothing).
-        A failure of the local stage returns Result("", None): the segment completes empty.
+        A failure of the last stage returns Result("", None, error=<message>): the segment
+        completes empty, and `error` tells the pipeline it was a failure and not silence.
         Returns None when the job is abandoned; the caller drops it. `on_submit()` is called
         once, when the segment first reaches a provider (after the probe wait), never again on
         a re-run: `submittedSecs` advances once per segment however often it falls down.
@@ -726,7 +731,7 @@ class Backend:
                 error = ProviderError.from_exception(exc)
                 if at == len(self.stages) - 1:
                     log(f"{prefix} {provider.name} failed: {error.message} - segment left empty")
-                    return Result("", None)
+                    return Result("", None, error=error.message)
                 if self.index == at:                   # only if the failed stage is still the chosen one
                     self.index = at + 1
                 log(f"{prefix} {provider.name} failed: {error.message} - using {self.name}")

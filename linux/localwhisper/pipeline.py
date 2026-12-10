@@ -20,11 +20,12 @@ Collaborators are injected, so the controller (T8a/T8b) and the tests supply the
                                finalization pending, or the trigger held (pipeInsertIsSafe)
   recording()                  True while a recording is running (the stream poll's gate)
   ui                           object with set_text(text), hide_overlay(), hide_progress_bar(),
-                               progress_changed() and progress_full(); any missing method is
-                               a no-op (see NullUi). The counters the bars are drawn from are
-                               `submitted_secs` and `transcribed_secs` of the manager.
+                               progress_changed(), progress_full() and show_error(text); any
+                               missing method is a no-op (see NullUi). The counters the bars are
+                               drawn from are `submitted_secs` and `transcribed_secs` of the manager.
   clipboard(text)              optional sink for a queued transcript when `reset` finds one
-  notify(text)                 passed to the local provider for the launch-failure notice
+  notify(text)                 the local provider's launch-failure notice, and `Transcription
+                               failed: <error>` when every provider failed (SPEC 10.5)
   backend_factory(job)         the job's provider chain; default `Backend.for_job` from the
                                job's snapshot
   is_noise(text)               per-segment rejection (default textproc.is_noise, a superset of
@@ -125,6 +126,8 @@ class Job:
     done: int = 0
     finalizing: bool = False
     inserted: bool = False         # delivered or queued: happens once
+    failed_segs: int = 0           # segments every provider of the chain failed for (not silence)
+    last_error: Optional[str] = None   # message of the failure that happened last
     abandoned: bool = False
     timer: Optional[object] = field(default=None, repr=False)     # stream poll handle
     tasks: dict = field(default_factory=dict, repr=False)         # segment number -> asyncio task
@@ -148,6 +151,7 @@ class NullUi:
     def hide_progress_bar(self): ...
     def progress_changed(self): ...     # submitted_secs or transcribed_secs moved
     def progress_full(self): ...        # both bars to the full scale (M:1927-1929)
+    def show_error(self, text): ...     # an error text that the overlay hides by itself (SPEC 10.5)
 
 
 # ================================================================ the manager
@@ -341,6 +345,21 @@ class PipelineManager:
         log(f"pipeline: a finished dictation was still queued - handed to the clipboard: '{queued}'")
         return queued
 
+    def discard(self, job):
+        """Drop one dictation that must not produce text, such as a recording cancelled by the
+        chord guard (SPEC 4.2): its backend stops, its running segments are cancelled and nothing
+        is delivered. Other live jobs are left alone (`reset` abandons them all). The audio
+        stays in the archive."""
+        if job is None or job.abandoned:
+            return
+        job.abandoned = True
+        if job.backend is not None:
+            job.backend.abandon()
+        for task in list(job.tasks.values()):
+            task.cancel()
+        log(f"pipeline: gen {job.gen} discarded")
+        self.pipe_cleanup(job)
+
     def cancel_inflight(self):
         """Cancel every segment task still running (daemon shutdown, or an emergency stop that
         must not leave a whisper-cli running: the local provider kills its process group when
@@ -509,6 +528,9 @@ class PipelineManager:
                                               on_submit=lambda: self._on_submit(job, len(group)))
         if result is None:                        # abandoned while the request was out
             return "", None
+        if result.error is not None:              # every provider failed: this is not silence
+            job.failed_segs += 1
+            job.last_error = result.error
         text, detected = result.text, result.lang
         # The Mac keeps `auto` as the language of a job whose server named none
         # (`effectiveLang == "auto" and detected or effectiveLang`, M:2105); a failed segment
@@ -567,6 +589,7 @@ class PipelineManager:
         final = normalize_text(" ".join(p for p in parts if p))
         log(f"pipeline: gen {job.gen} finalized {job.total} seg(s): '{final}'")
         self.pipe_cleanup(job)
+        error = self._failure(job, final)
 
         # This dictation finished behind a newer one. Inserting now would post keystrokes
         # into the trigger combo the user may still hold, and the overlay belongs to the
@@ -575,6 +598,8 @@ class PipelineManager:
             if final:
                 self.pending.append(Pending(final, job.lang, job.target))
                 log(f"pipeline: gen {job.gen} queued behind the current dictation ({len(self.pending)} pending)")
+            elif error:
+                self._report_failure(job, error, overlay=False)     # the overlay belongs to the newer dictation
             return
 
         if job is not self.current:
@@ -582,6 +607,8 @@ class PipelineManager:
             log(f"pipeline: gen {job.gen} inserting late - the recorder is idle")
             if final:
                 self._deliver(final, job.lang, job.target)
+            elif error:
+                self._report_failure(job, error, overlay=False)
             return
 
         # The queued text rides along to this dictation's destination: the user stands in it
@@ -594,11 +621,39 @@ class PipelineManager:
 
         if not final:
             self._ui("hide_progress_bar")
-            self._ui("hide_overlay")
+            if error:
+                self._report_failure(job, error, overlay=True)
+            else:
+                self._ui("hide_overlay")
             return
+        if error:                                # an earlier dictation's text rides along; this one's failed
+            self._report_failure(job, error, overlay=False)
         self._ui("progress_full")                # flash the completion bar, then fade it
         self._later(self.bar_fade_secs, self._fade_bar, job)
         self._deliver(final, job.lang, job.target)
+
+    @staticmethod
+    def _failure(job, final):
+        """The message of the last provider failure when the dictation has no text of its own
+        and at least one of its segments failed (a segment that came back empty because the
+        audio was silent is not a failure); otherwise None."""
+        if final or not job.failed_segs:
+            return None
+        return job.last_error or "request error"
+
+    def _report_failure(self, job, error, *, overlay):
+        """SPEC 10.5, a Linux addition: a dead server must not look like silence. The Mac only
+        logs this (Appendix B item 5). A notification `Transcription failed: <error>`, and the
+        same text on the overlay for 2.5 s when the overlay is this dictation's to use."""
+        text = f"Transcription failed: {error}"
+        log(f"pipeline: gen {job.gen} every provider failed - {text}")
+        if self.notify is not None:
+            try:
+                self.notify(text)
+            except Exception as exc:
+                log(f"pipeline: notify failed ({exc.__class__.__name__}: {exc})")
+        if overlay:
+            self._ui("show_error", text)
 
     def _fade_bar(self, job):
         if job is self.current:

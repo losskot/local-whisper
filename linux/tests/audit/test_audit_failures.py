@@ -171,8 +171,6 @@ def test_a_recorder_that_never_says_ready_fails_the_warm_up_cleanly_and_the_next
 
 # ------------------------------------------------------------------ the providers fail
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="AUDIT BUG-2: SPEC 10.5 `Transcription failed: <last error>` is not implemented (no notification when every provider fails)")
 def test_a_dead_provider_port_and_a_dead_local_server_end_in_a_defined_state_with_a_notification(run):
     """SPEC 10.5 (Linux addition): when every provider failed for every segment and nothing was inserted,
     post `Transcription failed: <last error>` so a dead server does not look like silence."""

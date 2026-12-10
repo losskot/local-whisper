@@ -177,8 +177,6 @@ def test_a_missing_signature_on_either_side_skips_the_check(run):
     run(body())
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="AUDIT BUG-1 (controller.py:863-880): the focus is compared before the hooks run, not just before the insertion")
 def test_the_focus_is_checked_again_after_slow_hooks_just_before_the_insertion(run):
     """SPEC 8.3: the signature is 're-checked immediately before insertion'. A before_insert hook that
     takes a while (the SPEC allows run_shell for 30 s) must not let the text land in a window the focus

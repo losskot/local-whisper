@@ -332,6 +332,9 @@ class UiServer:
         except ValueError:
             client.warn_once("json", f"ui: {client.kind} sent a line that is not JSON - ignored")
             return
+        except RecursionError:        # a line of 300000 `[` fits in the line limit and is not a ValueError
+            client.warn_once("nested", f"ui: {client.kind} sent a line nested too deeply - ignored")
+            return
         if not isinstance(message, dict):
             client.warn_once("shape", f"ui: {client.kind} sent a message that is not an object - ignored")
             return

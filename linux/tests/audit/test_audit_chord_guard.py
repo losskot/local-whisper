@@ -31,9 +31,6 @@ def reader_for(bus):
                                                            rescan_secs=60.0, poll_secs=0.01)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="AUDIT DEV-5 (hotkey.py:385, daemon.py:328): a chord-guard cancel after READY takes the normal "
-                          "stop path (Pop, Tink, finalization) instead of the silent warm-up-cancel path of SPEC 4.2")
 def test_a_quick_right_ctrl_shortcut_cancels_the_dictation_without_inserting_or_transcribing(run):
     async def body():
         bus = Bus()
