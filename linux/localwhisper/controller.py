@@ -30,8 +30,16 @@ Collaborators are injected, none is looked up globally:
         unguarded getByFile():play()")
   notify(text)   notifications titled `local-whisper`
   clipboard(text)   rescue of a queued transcript on an emergency stop
-  insert(text, lang, target)   insertTranscribedText; T8b replaces `insert_transcribed_text`
-        with the real flow (SPEC 8.1) and keeps this hook for the inserter
+  inserter   where the finished text goes (SPEC 8.1): `insert(text, mode, app)` with mode
+        `paste`, `copy` or `type`, and `press_enter()`; either may be a coroutine function.
+        `MemoryInserter` below is the in-memory sink of the WAV-feed harness and the tests;
+        the real one is `insert.Inserter` (T10)
+  hooks   the action hooks (SPEC 9, T12): an object that may define `Ctx` (the context class,
+        built as `Ctx(text=, lang=, output_mode=, app_name=, app_id=)`), `run_before(ctx)` and
+        `run_after(ctx)`, each possibly a coroutine function. Without it the hooks are skipped
+        and the plain `InsertCtx` below is used
+  insert(text, lang, target)   a replacement for the whole insertion flow of `insert_transcribed_text`
+        (the T8a hook); when given, `inserter`, `hooks` and the recent list are not used
   trigger_held()   True while the trigger keys are physically down (the hotkey reader)
   get_mic()   the pinned PipeWire node name or None (default `config.get_mic`)
   pipeline_factory(**callbacks) -> PipelineManager   default `PipelineManager`
@@ -41,13 +49,14 @@ Collaborators are injected, none is looked up globally:
 import asyncio
 import inspect
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
-from . import config
+from . import config, recent
 from .log import log
 from .pipeline import PipelineManager
 from .recorder import RecorderProcess
+from .textproc import is_hallucination, normalize_text, post_process
 
 # Phases reported through `Ui.phase` (SPEC 4.1).
 IDLE, WARMING, RECORDING, FINALIZING, TRANSCRIBING = "idle", "warming", "recording", "finalizing", "transcribing"
@@ -70,6 +79,10 @@ class Timings:
     click_defer_secs: float = 0.01          # M:1155, M:1171: overlay handlers act after this
     wake_tick_secs: float = 1.0             # SPEC 4.8: sleep detector period
     wake_gap_secs: float = 3.0              # SPEC 4.8: wall minus monotonic jump that means "slept"
+    enter_delay_secs: float = 0.15          # M:1684: Return after the insertion
+    overlay_linger_secs: float = 0.5        # M:118: the final text stays this long
+    misdirected_extra_linger_secs: float = 1.5      # M:1716: a misdirected text stays 0.5 + 1.5 s
+    double_chime_gap_secs: float = 0.35     # M:1714: second Glass when nothing was typed
 
 
 class Ui:
@@ -89,6 +102,8 @@ class Ui:
     progress_changed()     submitted or transcribed seconds moved (from the pipeline)
     progress_full()        both bars to the full scale (from the pipeline)
     hide_progress_bar()    the three bars to alpha 0 (from the pipeline)
+    attach(controller)     optional: called once by the controller, so a model can read the
+                           pipeline's progress counters (`overlay_model.OverlayModel` does)
     """
 
     def phase(self, name): ...
@@ -102,6 +117,72 @@ class Ui:
     def progress_changed(self): ...
     def progress_full(self): ...
     def hide_progress_bar(self): ...
+
+
+@dataclass
+class InsertCtx:
+    """The context of one insertion (SPEC 9.2 names), used when no `hooks.Ctx` is supplied.
+    `original_text` is the text as it was when the context was built, before any hook edit
+    (the recent-dictations entry is made from it, SPEC 8.1 step 6)."""
+
+    text: str
+    lang: Optional[str] = None
+    output_mode: str = "paste"
+    app_name: Optional[str] = None
+    app_id: Optional[str] = None
+    insert: bool = True
+    inserted: bool = False
+    handled: bool = False
+    timestamp: float = field(default_factory=time.time)
+    original_text: str = field(init=False)
+
+    def __post_init__(self):
+        self.original_text = self.text
+
+    @property
+    def text_lower(self) -> str:
+        return self.text.lower()
+
+    @property
+    def app_bundle_id(self):
+        return self.app_id
+
+    @property
+    def iso_time(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.timestamp))
+
+    def set_text(self, text):
+        if isinstance(text, str):
+            self.text = normalize_text(text)
+
+    def disable_insert(self):
+        self.insert = False
+
+    def enable_insert(self):
+        self.insert = True
+
+
+class MemoryInserter:
+    """An inserter that only remembers. The WAV-feed harness and the tests use it, so no
+    keystroke, clipboard or window of the live session is touched. `events` is the ordered
+    record: `("insert", text, mode)` and `("enter",)`; `inserts` has `(text, mode, app)`."""
+
+    def __init__(self):
+        self.events = []
+        self.inserts = []
+        self.enters = 0
+
+    def insert(self, text, mode, app=None):
+        self.inserts.append((text, mode, app))
+        self.events.append(("insert", text, mode))
+
+    def press_enter(self):
+        self.enters += 1
+        self.events.append(("enter",))
+
+    @property
+    def last_text(self) -> Optional[str]:
+        return self.inserts[-1][0] if self.inserts else None
 
 
 def default_recorder_factory(source=None, speed=None, env=None):
@@ -141,8 +222,8 @@ class _PipelineUi:
 
 class Controller:
     def __init__(self, *, recorder_factory=None, ui=None, focus=None, play_sound=None, notify=None,
-                 clipboard=None, insert=None, trigger_held=None, get_mic=None, timings=None,
-                 pipeline_factory=None, monotonic=time.monotonic, wall=time.time):
+                 clipboard=None, insert=None, inserter=None, hooks=None, trigger_held=None, get_mic=None,
+                 timings=None, pipeline_factory=None, monotonic=time.monotonic, wall=time.time):
         self.timings = timings or Timings()
         self.recorder_factory = recorder_factory or default_recorder_factory()
         self.ui = ui if ui is not None else Ui()
@@ -151,6 +232,8 @@ class Controller:
         self._notify_fn = notify
         self._clipboard_fn = clipboard
         self._insert_fn = insert
+        self.inserter = inserter
+        self.hooks = hooks
         self._trigger_held = trigger_held or (lambda: False)
         self._get_mic = get_mic or config.get_mic
         self._mono = monotonic
@@ -164,8 +247,10 @@ class Controller:
         self.overlay_pinned = False
         self.warmup_attempt = 0
         self.recorder = None                    # recorderTask: kept while the process still flushes
-        self.captured_app_name = None           # captureActiveApp (M:751)
+        self.captured_app = None                # the focus signature taken by captureActiveApp (M:751)
+        self.captured_app_name = None
         self.captured_app_id = None
+        self.last_insertion = None              # what the last finishInsertion did (dict), for the harness
 
         # timers (handles of loop.call_later)
         self._finalize_timer = None
@@ -173,6 +258,9 @@ class Controller:
         self._warmup_timer = None
         self._error_hide_timer = None
         self._tick_handle = None
+        self._linger_timer = None               # the deferred hide after an insertion (M:1717)
+        self._late = set()                      # Return key and second chime timers
+        self._insertions = set()                # running `finish_insertion` tasks
         self._tasks = set()
 
         # overlay mouse state (M:1128): the target taken at mouse-down, and "stop on mouse-up"
@@ -187,6 +275,9 @@ class Controller:
         self.pipeline = factory(insert=self.insert_transcribed_text, busy=self.busy,
                                 recording=lambda: self.is_recording, ui=_PipelineUi(self),
                                 clipboard=self._to_clipboard, notify=self.notify)
+        attach = getattr(self.ui, "attach", None)        # the overlay model reads the progress counters
+        if callable(attach):
+            attach(self)
 
     # ================================================================ small helpers
 
@@ -225,6 +316,16 @@ class Controller:
     @staticmethod
     def _later(delay, fn, *args):
         return asyncio.get_running_loop().call_later(delay, fn, *args)
+
+    def _later_tracked(self, delay, fn, *args):
+        """A timer that `shutdown` cancels (the Return key and the second chime)."""
+        handle = None
+
+        def fire():
+            self._late.discard(handle)
+            fn(*args)
+        handle = self._later(delay, fire)
+        self._late.add(handle)
 
     @staticmethod
     def _cancel(handle):
@@ -283,9 +384,12 @@ class Controller:
         self._ui("set_text", text)
 
     def show_overlay(self):
-        """showOverlay (M:1193): a fresh overlay, neither pinned nor locked."""
+        """showOverlay (M:1193): a fresh overlay, neither pinned nor locked. A hide still
+        scheduled by the previous dictation's insertion is dropped: on the Mac it would
+        delete this overlay during the warm-up, when the isRecording guard does not hold yet."""
         self.overlay_pinned = False
         self.recording_locked = False
+        self._linger_timer = self._cancel(self._linger_timer)
         self._ui("show_overlay")
 
     def hide_overlay(self):
@@ -298,6 +402,7 @@ class Controller:
     def force_hide_overlay(self):
         """forceHideOverlay (M:1210): unconditional."""
         self.overlay_pinned = False
+        self._linger_timer = self._cancel(self._linger_timer)
         self._ui("hide_overlay")
 
     # ================================================================ focus
@@ -329,6 +434,7 @@ class Controller:
         if sig is not None:
             app_id = getattr(sig, "app_id", None)
             name = getattr(sig, "app_name", None) or getattr(sig, "wm_class", None)
+        self.captured_app = sig
         self.captured_app_id = app_id
         self.captured_app_name = name or app_id
 
@@ -588,6 +694,8 @@ class Controller:
         # Every live job is abandoned, one a newer recording detached included; a transcript
         # that already finished is rescued to the clipboard rather than dropped.
         rescued = self.pipeline.reset()
+        for task in list(self._insertions):      # a transcript still in the hooks must not be typed after a stop
+            task.cancel()
         self.force_hide_overlay()
         self.sync_phase()
         self.pipeline.cancel_inflight()          # killall whisper-cli
@@ -699,14 +807,162 @@ class Controller:
             log("system: recording was still active across sleep, forcing stop")
             self.stop_recording()
 
-    # ================================================================ insertion (T8b)
+    # ================================================================ insertion (SPEC 8.1, M:1638-1731)
+
+    @property
+    def inserting(self) -> bool:
+        """True while a finished dictation is still going through the hooks and the inserter."""
+        return bool(self._insertions)
 
     def insert_transcribed_text(self, text, lang, target):
-        """insertTranscribedText (SPEC 8.1): called by the pipeline with a finished dictation.
-        T8a hands it to the injected `insert`; T8b implements post-processing, the focus
-        re-check, hooks and the insertion flow here."""
+        """insertTranscribedText (M:1720-1731): called by the pipeline with a finished
+        dictation. An empty or hallucinated text only hides the overlay; otherwise the app-aware
+        post-processing runs and `finish_insertion` takes over as a task that starts at once,
+        so a synchronous inserter has finished when this returns. Returns that task or None."""
         if self._insert_fn is not None:
             self._insert_fn(text, lang, target)
+            return None
+        if text == "" or is_hallucination(text):
+            self.hide_overlay()
+            return None
+        text = post_process(text, self.captured_app if self.captured_app is not None else self.captured_app_id)
+        if text == "":
+            self.hide_overlay()
+            return None
+        task = asyncio.Task(self._finish_logged(text, lang, target), loop=asyncio.get_running_loop(), eager_start=True)
+        if not task.done():
+            self._insertions.add(task)
+            task.add_done_callback(self._insertions.discard)
+        return task
+
+    async def _finish_logged(self, text, lang, target):
+        try:
+            await self.finish_insertion(text, lang, target)
+        except asyncio.CancelledError:
+            log("final: insertion cancelled")
+            raise
+        except Exception as exc:                 # the overlay must not stay on "Transcribing..."
+            log(f"final: ERROR in the insertion ({exc.__class__.__name__}: {exc})")
+            self.hide_overlay()
+
+    async def finish_insertion(self, text, lang, target):
+        """finishInsertion (M:1652-1717). `target` is the focus signature taken when the key
+        was released; when what is focused now differs, nothing is typed and the text goes to
+        the clipboard (`misdirected`, two chimes, a longer overlay). An empty string as target
+        matches no focus: it marks a batch of dictations aimed at different places."""
+        mode, misdirected = config.get_output_mode(), False
+        if target is not None and mode != "copy":
+            now = self.focus_target()
+            if now is not None and now != target:
+                misdirected = True
+                mode = "copy"
+                log("insert: focus moved since the key was released -- clipboard only\n"
+                    f"  target: {target}\n  now:    {now}")
+
+        ctx = self._make_ctx(normalize_text(text), lang or config.get_lang(), mode)
+        await self._run_hook("run_before", ctx)
+
+        final_text = normalize_text(ctx.text)
+        if final_text == "":
+            log("final: empty text after actions")
+            self.hide_overlay()
+            return
+
+        if ctx.insert:
+            ctx.inserted = await self._insert_at_cursor(final_text, ctx.output_mode)
+            if config.get_enter_mode() and ctx.output_mode != "copy":
+                self._later_tracked(self.timings.enter_delay_secs, self._press_enter)
+        else:
+            log("final: insertion disabled by action hooks")
+
+        ctx.text = final_text
+        await self._run_hook("run_after", ctx)
+
+        recent.add({"text": ctx.original_text, "time": int(time.time()), "inserted": ctx.inserted,
+                    "app": self.captured_app_name or "?"})
+
+        display = final_text
+        if lang:
+            display += f" [{lang.upper()}]"
+        if misdirected:
+            display = "CLIPBOARD: " + display
+        self.last_insertion = {"text": final_text, "lang": lang, "mode": ctx.output_mode,
+                               "misdirected": misdirected, "inserted": ctx.inserted, "display": display}
+        self.set_overlay_text(display)
+        self._sound("Glass")
+        if misdirected:
+            # Two chimes, not one: nothing was typed, the text is waiting on the clipboard.
+            self._later_tracked(self.timings.double_chime_gap_secs, self._sound, "Glass")
+        linger = self.timings.overlay_linger_secs
+        if misdirected:
+            linger += self.timings.misdirected_extra_linger_secs
+        self._linger_timer = self._cancel(self._linger_timer)
+        self._linger_timer = self._later(linger, self._linger_done)
+
+    def _linger_done(self):
+        self._linger_timer = None
+        self.hide_overlay()
+
+    def _make_ctx(self, text, lang, mode):
+        factory = getattr(self.hooks, "Ctx", None) or InsertCtx
+        return factory(text=text, lang=lang, output_mode=mode, app_name=self.captured_app_name,
+                       app_id=self.captured_app_id)
+
+    async def _run_hook(self, name, ctx):
+        """beforeInsert plus the actions list, or afterInsert: under pcall on the Mac, so a
+        hook that raises is logged and the dictation goes on."""
+        hook = getattr(self.hooks, name, None)
+        if hook is None:
+            return
+        try:
+            result = hook(ctx)
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"actions: {name} failed ({exc.__class__.__name__}: {exc})")
+
+    async def _insert_at_cursor(self, text, mode) -> bool:
+        """insertTextAtCursor (M:1638-1649). The inserter does the work for `paste`, `copy`
+        and `type`; a failure puts the text on the clipboard sink instead of losing it."""
+        if self.inserter is None:
+            log("insert: no inserter configured")
+            self._to_clipboard(text)
+            return False
+        app = self.captured_app if self.captured_app is not None else self.captured_app_id
+        try:
+            result = self.inserter.insert(text, mode, app)
+            if inspect.isawaitable(result):
+                await result
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"insert: failed ({exc.__class__.__name__}: {exc}) - text copied instead")
+            self._to_clipboard(text)
+            return False
+
+    def _press_enter(self):
+        """Return after the insertion, when enter mode is on (M:1684)."""
+        press = getattr(self.inserter, "press_enter", None)
+        if press is None:
+            return
+        try:
+            result = press()
+            if inspect.isawaitable(result):
+                self._spawn_task(self._guard("insert: Return key failed", result))
+        except Exception as exc:
+            log(f"insert: Return key failed ({exc.__class__.__name__}: {exc})")
+
+    @staticmethod
+    async def _guard(label, awaitable):
+        try:
+            await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"{label} ({exc.__class__.__name__}: {exc})")
 
     # ================================================================ shutdown (SPEC 13.2)
 
@@ -717,6 +973,12 @@ class Controller:
         self._warmup_timer = self._cancel(self._warmup_timer)
         self._error_hide_timer = self._cancel(self._error_hide_timer)
         self._tick_handle = self._cancel(self._tick_handle)
+        self._linger_timer = self._cancel(self._linger_timer)
+        for handle in list(self._late):
+            handle.cancel()
+        self._late.clear()
+        for task in list(self._insertions):
+            task.cancel()
         if self.recorder is not None:
             self.recorder.supersede()
             self.recorder.terminate()
