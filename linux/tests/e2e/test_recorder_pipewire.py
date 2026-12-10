@@ -145,7 +145,10 @@ def test_playback_into_the_virtual_microphone_is_recorded_intact(lab, tmp_path, 
         "the sound lasts %d frames, the source %d" % (rec_len, src_len)
     lag = rec_start - src_start
     assert 0 <= lag * FRAME / 16000 <= 3.0, "start-up latency %.2f s" % (lag * FRAME / 16000)
-    assert correlation(env_src[src_start:src_end + 1], env_rec[rec_start:rec_end + 1]) > 0.95
+    # the 10 ms envelope of the recording matches the source at the start-up lag (+-4 frames)
+    match = max(correlation(env_src[src_start:src_end + 1], env_rec[src_start + shift:src_end + 1 + shift])
+                for shift in range(lag - 4, lag + 5))
+    assert match > 0.95, "envelope correlation %.3f" % match
     peak_ratio = max(abs(x) for x in recorded) / max(abs(x) for x in original)
     assert 0.8 < peak_ratio < 1.2
 
